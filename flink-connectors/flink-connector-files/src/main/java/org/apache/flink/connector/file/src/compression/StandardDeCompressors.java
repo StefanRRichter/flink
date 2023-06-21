@@ -24,6 +24,7 @@ import org.apache.flink.api.common.io.compression.DeflateInflaterInputStreamFact
 import org.apache.flink.api.common.io.compression.GzipInflaterInputStreamFactory;
 import org.apache.flink.api.common.io.compression.InflaterInputStreamFactory;
 import org.apache.flink.api.common.io.compression.XZInputStreamFactory;
+import org.apache.flink.util.CollectionUtil;
 
 import javax.annotation.Nullable;
 
@@ -86,7 +87,7 @@ public final class StandardDeCompressors {
             final InflaterInputStreamFactory<?>... decompressors) {
 
         final LinkedHashMap<String, InflaterInputStreamFactory<?>> map =
-                new LinkedHashMap<>(decompressors.length);
+                CollectionUtil.newLinkedHashMapWithExpectedSize(decompressors.length);
         for (InflaterInputStreamFactory<?> decompressor : decompressors) {
             for (String suffix : decompressor.getCommonFileExtensions()) {
                 map.put(suffix, decompressor);
