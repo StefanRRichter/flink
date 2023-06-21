@@ -20,13 +20,13 @@ package org.apache.flink.connector.base.source.reader;
 
 import org.apache.flink.annotation.PublicEvolving;
 import org.apache.flink.api.connector.source.SourceSplit;
+import org.apache.flink.util.CollectionUtil;
 
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -87,7 +87,7 @@ public class RecordsBySplits<E> implements RecordsWithSplitIds<E> {
     public static class Builder<E> {
 
         private final Map<String, Collection<E>> recordsBySplits = new LinkedHashMap<>();
-        private final Set<String> finishedSplits = new HashSet<>(2);
+        private final Set<String> finishedSplits = CollectionUtil.newHashSetWithExpectedSize(2);
 
         /**
          * Add the record from the given split ID.

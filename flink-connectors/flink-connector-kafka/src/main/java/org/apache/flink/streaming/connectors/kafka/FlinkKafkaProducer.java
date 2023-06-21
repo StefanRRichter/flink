@@ -47,6 +47,7 @@ import org.apache.flink.streaming.connectors.kafka.internals.metrics.KafkaMetric
 import org.apache.flink.streaming.connectors.kafka.partitioner.FlinkFixedPartitioner;
 import org.apache.flink.streaming.connectors.kafka.partitioner.FlinkKafkaPartitioner;
 import org.apache.flink.streaming.util.serialization.KeyedSerializationSchema;
+import org.apache.flink.util.CollectionUtil;
 import org.apache.flink.util.ExceptionUtils;
 import org.apache.flink.util.NetUtils;
 import org.apache.flink.util.Preconditions;
@@ -1777,7 +1778,7 @@ public class FlinkKafkaProducer<IN>
         public FlinkKafkaProducer.KafkaTransactionContext deserialize(DataInputView source)
                 throws IOException {
             int numIds = source.readInt();
-            Set<String> ids = new HashSet<>(numIds);
+            Set<String> ids = CollectionUtil.newHashSetWithExpectedSize(numIds);
             for (int i = 0; i < numIds; i++) {
                 ids.add(source.readUTF());
             }

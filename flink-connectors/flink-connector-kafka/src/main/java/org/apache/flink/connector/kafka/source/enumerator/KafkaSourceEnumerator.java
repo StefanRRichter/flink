@@ -28,6 +28,7 @@ import org.apache.flink.connector.kafka.source.KafkaSourceOptions;
 import org.apache.flink.connector.kafka.source.enumerator.initializer.OffsetsInitializer;
 import org.apache.flink.connector.kafka.source.enumerator.subscriber.KafkaSubscriber;
 import org.apache.flink.connector.kafka.source.split.KafkaPartitionSplit;
+import org.apache.flink.util.CollectionUtil;
 import org.apache.flink.util.FlinkRuntimeException;
 
 import org.apache.kafka.clients.admin.AdminClient;
@@ -273,7 +274,8 @@ public class KafkaSourceEnumerator
         Map<TopicPartition, Long> stoppingOffsets =
                 stoppingOffsetInitializer.getPartitionOffsets(newPartitions, offsetsRetriever);
 
-        Set<KafkaPartitionSplit> partitionSplits = new HashSet<>(newPartitions.size());
+        Set<KafkaPartitionSplit> partitionSplits =
+                CollectionUtil.newHashSetWithExpectedSize(newPartitions.size());
         for (TopicPartition tp : newPartitions) {
             Long startingOffset = startingOffsets.get(tp);
             long stoppingOffset =
