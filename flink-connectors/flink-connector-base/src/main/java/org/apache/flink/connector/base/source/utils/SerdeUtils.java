@@ -21,6 +21,7 @@ package org.apache.flink.connector.base.source.utils;
 import org.apache.flink.annotation.Internal;
 import org.apache.flink.api.connector.source.SourceSplit;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
+import org.apache.flink.util.CollectionUtil;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -28,7 +29,6 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Function;
 
@@ -114,7 +114,8 @@ public class SerdeUtils {
                 DataInputStream in = new DataInputStream(bais)) {
 
             int numSubtasks = in.readInt();
-            Map<Integer, C> splitsAssignments = new HashMap<>(numSubtasks);
+            Map<Integer, C> splitsAssignments =
+                    CollectionUtil.newHashMapWithExpectedSize(numSubtasks);
             int serializerVersion = in.readInt();
             for (int i = 0; i < numSubtasks; i++) {
                 int subtaskId = in.readInt();

@@ -23,6 +23,7 @@ import org.apache.flink.metrics.MetricGroup;
 import org.apache.flink.streaming.api.functions.source.SourceFunction;
 import org.apache.flink.streaming.connectors.kafka.KafkaDeserializationSchema;
 import org.apache.flink.streaming.runtime.tasks.ProcessingTimeService;
+import org.apache.flink.util.CollectionUtil;
 import org.apache.flink.util.Collector;
 import org.apache.flink.util.SerializedValue;
 
@@ -36,7 +37,6 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nonnull;
 
 import java.util.ArrayDeque;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -208,7 +208,8 @@ public class KafkaFetcher<T> extends AbstractFetcher<T, TopicPartition> {
         @SuppressWarnings("unchecked")
         List<KafkaTopicPartitionState<T, TopicPartition>> partitions = subscribedPartitionStates();
 
-        Map<TopicPartition, OffsetAndMetadata> offsetsToCommit = new HashMap<>(partitions.size());
+        Map<TopicPartition, OffsetAndMetadata> offsetsToCommit =
+                CollectionUtil.newHashMapWithExpectedSize(partitions.size());
 
         for (KafkaTopicPartitionState<T, TopicPartition> partition : partitions) {
             Long lastProcessedOffset = offsets.get(partition.getKafkaTopicPartition());

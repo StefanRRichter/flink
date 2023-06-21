@@ -29,6 +29,7 @@ import org.apache.flink.streaming.api.functions.source.SourceFunction.SourceCont
 import org.apache.flink.streaming.connectors.kafka.config.OffsetCommitMode;
 import org.apache.flink.streaming.connectors.kafka.internals.metrics.KafkaConsumerMetricConstants;
 import org.apache.flink.streaming.runtime.tasks.ProcessingTimeService;
+import org.apache.flink.util.CollectionUtil;
 import org.apache.flink.util.SerializedValue;
 
 import javax.annotation.Nonnull;
@@ -332,7 +333,8 @@ public abstract class AbstractFetcher<T, KPH> {
         // this method assumes that the checkpoint lock is held
         assert Thread.holdsLock(checkpointLock);
 
-        HashMap<KafkaTopicPartition, Long> state = new HashMap<>(subscribedPartitionStates.size());
+        HashMap<KafkaTopicPartition, Long> state =
+                CollectionUtil.newHashMapWithExpectedSize(subscribedPartitionStates.size());
         for (KafkaTopicPartitionState<T, KPH> partition : subscribedPartitionStates) {
             state.put(partition.getKafkaTopicPartition(), partition.getOffset());
         }
@@ -466,7 +468,8 @@ public abstract class AbstractFetcher<T, KPH> {
             ClassLoader userCodeClassLoader)
             throws IOException, ClassNotFoundException {
 
-        Map<KafkaTopicPartition, Long> partitionsToInitialOffset = new HashMap<>(partitions.size());
+        Map<KafkaTopicPartition, Long> partitionsToInitialOffset =
+                CollectionUtil.newHashMapWithExpectedSize(partitions.size());
         for (KafkaTopicPartition partition : partitions) {
             partitionsToInitialOffset.put(partition, initialOffset);
         }

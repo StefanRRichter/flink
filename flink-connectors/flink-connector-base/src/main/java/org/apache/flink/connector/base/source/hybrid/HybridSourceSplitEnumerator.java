@@ -28,6 +28,7 @@ import org.apache.flink.api.connector.source.SplitsAssignment;
 import org.apache.flink.api.connector.source.SupportsIntermediateNoMoreSplits;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
 import org.apache.flink.metrics.groups.SplitEnumeratorMetricGroup;
+import org.apache.flink.util.CollectionUtil;
 import org.apache.flink.util.Preconditions;
 
 import org.slf4j.Logger;
@@ -368,7 +369,8 @@ public class HybridSourceSplitEnumerator
         }
 
         private Map<Integer, ReaderInfo> filterRegisteredReaders(Map<Integer, ReaderInfo> readers) {
-            Map<Integer, ReaderInfo> readersForSource = new HashMap<>(readers.size());
+            Map<Integer, ReaderInfo> readersForSource =
+                    CollectionUtil.newHashMapWithExpectedSize(readers.size());
             for (Map.Entry<Integer, ReaderInfo> e : readers.entrySet()) {
                 if (readerSourceIndex.get(e.getKey()) == (Integer) sourceIndex) {
                     readersForSource.put(e.getKey(), e.getValue());

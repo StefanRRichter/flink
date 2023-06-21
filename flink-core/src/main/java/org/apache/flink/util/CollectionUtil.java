@@ -77,7 +77,7 @@ public final class CollectionUtil {
 
     /** Partition a collection into approximately n buckets. */
     public static <T> Collection<List<T>> partition(Collection<T> elements, int numBuckets) {
-        Map<Integer, List<T>> buckets = new HashMap<>(numBuckets);
+        Map<Integer, List<T>> buckets = newHashMapWithExpectedSize(numBuckets);
 
         int initialCapacity = elements.size() / numBuckets;
 

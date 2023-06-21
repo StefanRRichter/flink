@@ -30,6 +30,7 @@ import org.apache.flink.streaming.connectors.kafka.internals.KafkaFetcher;
 import org.apache.flink.streaming.connectors.kafka.internals.KafkaPartitionDiscoverer;
 import org.apache.flink.streaming.connectors.kafka.internals.KafkaTopicPartition;
 import org.apache.flink.streaming.connectors.kafka.internals.KafkaTopicsDescriptor;
+import org.apache.flink.util.CollectionUtil;
 import org.apache.flink.util.PropertiesUtil;
 import org.apache.flink.util.SerializedValue;
 
@@ -41,7 +42,6 @@ import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -281,13 +281,15 @@ public class FlinkKafkaConsumer<T> extends FlinkKafkaConsumerBase<T> {
     protected Map<KafkaTopicPartition, Long> fetchOffsetsWithTimestamp(
             Collection<KafkaTopicPartition> partitions, long timestamp) {
 
-        Map<TopicPartition, Long> partitionOffsetsRequest = new HashMap<>(partitions.size());
+        Map<TopicPartition, Long> partitionOffsetsRequest =
+                CollectionUtil.newHashMapWithExpectedSize(partitions.size());
         for (KafkaTopicPartition partition : partitions) {
             partitionOffsetsRequest.put(
                     new TopicPartition(partition.getTopic(), partition.getPartition()), timestamp);
         }
 
-        final Map<KafkaTopicPartition, Long> result = new HashMap<>(partitions.size());
+        final Map<KafkaTopicPartition, Long> result =
+                CollectionUtil.newHashMapWithExpectedSize(partitions.size());
         // use a short-lived consumer to fetch the offsets;
         // this is ok because this is a one-time operation that happens only on startup
         try (KafkaConsumer<?, ?> consumer = new KafkaConsumer(properties)) {

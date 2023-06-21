@@ -30,6 +30,7 @@ import org.apache.flink.streaming.api.functions.source.SourceFunction;
 import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.connectors.kafka.KafkaDeserializationSchema;
 import org.apache.flink.streaming.runtime.tasks.ProcessingTimeService;
+import org.apache.flink.util.CollectionUtil;
 import org.apache.flink.util.Preconditions;
 import org.apache.flink.util.SerializedValue;
 
@@ -38,7 +39,6 @@ import org.apache.kafka.common.TopicPartition;
 
 import java.io.Serializable;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -268,7 +268,7 @@ public class KafkaShuffleFetcher<T> extends KafkaFetcher<T> {
 
         WatermarkHandler(int producerParallelism) {
             this.producerParallelism = producerParallelism;
-            this.subtaskWatermark = new HashMap<>(producerParallelism);
+            this.subtaskWatermark = CollectionUtil.newHashMapWithExpectedSize(producerParallelism);
         }
 
         private Optional<Watermark> checkAndGetNewWatermark(KafkaShuffleWatermark newWatermark) {

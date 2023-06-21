@@ -45,6 +45,7 @@ import org.apache.flink.streaming.api.operators.BoundedOneInput;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
 import org.apache.flink.streaming.api.operators.util.SimpleVersionedListState;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
+import org.apache.flink.util.CollectionUtil;
 
 import javax.annotation.Nullable;
 
@@ -321,7 +322,8 @@ public class CompactorOperator
         private Map<Long, List<CompactorRequest>> deserializeV1(DataInputDeserializer in)
                 throws IOException {
             int size = in.readInt();
-            Map<Long, List<CompactorRequest>> requestMap = new HashMap<>(size);
+            Map<Long, List<CompactorRequest>> requestMap =
+                    CollectionUtil.newHashMapWithExpectedSize(size);
             for (int i = 0; i < size; i++) {
                 long cpId = in.readLong();
                 List<CompactorRequest> requests =
