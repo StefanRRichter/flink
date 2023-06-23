@@ -256,6 +256,13 @@ public abstract class Transformation<T> {
 
     public void setParallelism(int parallelism, boolean parallelismConfigured) {
         OperatorValidationUtils.validateParallelism(parallelism);
+        if (maxParallelism > parallelism) {
+            if (!parallelismConfigured) {
+                parallelism = maxParallelism;
+            } else {
+                throw new IllegalStateException(parallelism + " > " + maxParallelism);
+            }
+        }
         this.parallelism = parallelism;
         this.parallelismConfigured =
                 parallelismConfigured && parallelism != ExecutionConfig.PARALLELISM_DEFAULT;
@@ -282,6 +289,13 @@ public abstract class Transformation<T> {
     public void setMaxParallelism(int maxParallelism) {
         OperatorValidationUtils.validateMaxParallelism(maxParallelism, UPPER_BOUND_MAX_PARALLELISM);
         this.maxParallelism = maxParallelism;
+        if (parallelism > maxParallelism) {
+            if (parallelismConfigured) {
+                throw new IllegalStateException(parallelism + " > " + maxParallelism);
+            } else {
+                parallelism = maxParallelism;
+            }
+        }
     }
 
     /**

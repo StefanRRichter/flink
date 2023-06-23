@@ -305,6 +305,101 @@ class StreamingJobGraphGeneratorTest {
     }
 
     @Test
+    void testTransformationSetMinimalMaxParallelismForChain() {
+        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+
+        DataStreamSource<Long> source = env.fromSequence(1L, 3L);
+        source.setParallelism(1)
+                .setMaxParallelism(128)
+                .map(i -> i)
+                .setParallelism(1)
+                .setMaxParallelism(1)
+                .print()
+                .setMaxParallelism(1);
+
+        StreamGraph streamGraph = env.getStreamGraph();
+
+        List<JobVertex> vertices =
+                streamGraph.getJobGraph().getVerticesSortedTopologicallyFromSources();
+
+        assertThat(vertices.size()).isEqualTo(1);
+        JobVertex jobVertex = vertices.get(0);
+        assertThat(jobVertex.getMaxParallelism()).isEqualTo(1);
+        assertThat(jobVertex.getParallelism()).isEqualTo(1);
+    }
+
+    @Test
+    void testTransformationMaxParallelismLimitsParallelism() {
+        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+
+        env.setParallelism(16);
+
+        DataStreamSource<Long> source = env.fromSequence(1L, 3L);
+        source.map(i -> i).setMaxParallelism(3).print().setMaxParallelism(32);
+
+        StreamGraph streamGraph = env.getStreamGraph();
+
+        List<JobVertex> vertices =
+                streamGraph.getJobGraph().getVerticesSortedTopologicallyFromSources();
+
+        assertThat(vertices.size()).isEqualTo(3);
+        JobVertex jobVertex0 = vertices.get(0);
+        assertThat(jobVertex0.getMaxParallelism()).isEqualTo(-1);
+        assertThat(jobVertex0.getParallelism()).isEqualTo(16);
+
+        JobVertex jobVertex1 = vertices.get(1);
+        assertThat(jobVertex1.getMaxParallelism()).isEqualTo(3);
+        assertThat(jobVertex1.getParallelism()).isEqualTo(3);
+
+        JobVertex jobVertex2 = vertices.get(2);
+        assertThat(jobVertex2.getMaxParallelism()).isEqualTo(32);
+        assertThat(jobVertex2.getParallelism()).isEqualTo(16);
+    }
+
+    @Test
+    void testTransformationMaxParallelismLimitsParallelism2() {
+        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+
+        env.setParallelism(16);
+        env.setMaxParallelism(16);
+
+        DataStreamSource<Long> source = env.fromSequence(1L, 3L);
+        source.setMaxParallelism(2)
+                .map(i -> i)
+                .setMaxParallelism(1)
+                .setParallelism(2)
+                .print()
+                .setParallelism(2);
+
+        StreamGraph streamGraph = env.getStreamGraph();
+
+        List<JobVertex> vertices =
+                streamGraph.getJobGraph().getVerticesSortedTopologicallyFromSources();
+
+        vertices.forEach(
+                x ->
+                        System.out.println(
+                                x.getMaxParallelism()
+                                        + " "
+                                        + x.getName()
+                                        + " "
+                                        + x.getParallelism()));
+
+        //        assertThat(vertices.size()).isEqualTo(3);
+        //        JobVertex jobVertex0 = vertices.get(0);
+        //        assertThat(jobVertex0.getMaxParallelism()).isEqualTo(-1);
+        //        assertThat(jobVertex0.getParallelism()).isEqualTo(16);
+        //
+        //        JobVertex jobVertex1 = vertices.get(1);
+        //        assertThat(jobVertex1.getMaxParallelism()).isEqualTo(3);
+        //        assertThat(jobVertex1.getParallelism()).isEqualTo(3);
+        //
+        //        JobVertex jobVertex2 = vertices.get(2);
+        //        assertThat(jobVertex2.getMaxParallelism()).isEqualTo(32);
+        //        assertThat(jobVertex2.getParallelism()).isEqualTo(16);
+    }
+
+    @Test
     void testChainNodeSetParallelism() {
         StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
         env.fromSequence(1L, 3L).map(value -> value).print().setParallelism(env.getParallelism());

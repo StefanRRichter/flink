@@ -30,7 +30,8 @@ import org.apache.flink.streaming.api.transformations.LegacySinkTransformation;
 public class CollectStreamSink<T> extends DataStreamSink<T> {
     public CollectStreamSink(DataStream<T> inputStream, CollectSinkOperatorFactory<T> factory) {
         super(
-                new LegacySinkTransformation<T>(
-                        inputStream.getTransformation(), "Collect Stream Sink", factory, 1));
+                new LegacySinkTransformation<>(
+                        inputStream.getTransformation(), "Collect Stream Sink", factory, 1, true));
+        setMaxParallelism(1);
     }
 }
