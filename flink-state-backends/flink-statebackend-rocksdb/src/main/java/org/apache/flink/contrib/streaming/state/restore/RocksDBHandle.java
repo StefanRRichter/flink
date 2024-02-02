@@ -111,6 +111,10 @@ class RocksDBHandle implements AutoCloseable {
         this.writeBufferManagerCapacity = writeBufferManagerCapacity;
     }
 
+    boolean isOpen() {
+        return db != null;
+    }
+
     void openDB() throws IOException {
         loadDb();
     }

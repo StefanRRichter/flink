@@ -205,24 +205,44 @@ public class RocksDBIncrementalCheckpointUtils {
         if (clipMinRangeRequired || clipMaxRangeRequired) {
             for (ColumnFamilyHandle columnFamilyHandle : columnFamilyHandles) {
                 db.clipColumnFamily(columnFamilyHandle, beginKeyGroupBytes, endKeyGroupBytes);
+                db.compactRange(columnFamilyHandle);
             }
 
-            if (clipMinRangeRequired) {
-                for (ColumnFamilyHandle columnFamilyHandle : columnFamilyHandles) {
-                    db.compactRange(columnFamilyHandle, new byte[] {}, beginKeyGroupBytes);
-                }
-            }
-
-            if (clipMaxRangeRequired) {
-                for (ColumnFamilyHandle columnFamilyHandle : columnFamilyHandles) {
-                    db.compactRange(
-                            columnFamilyHandle,
-                            endKeyGroupBytes,
-                            // This key is larger than the current limit for key groups
-                            new byte[] {(byte) 0xFF, (byte) 0xFF});
-                }
-            }
+            //            if (clipMinRangeRequired) {
+            //                for (ColumnFamilyHandle columnFamilyHandle : columnFamilyHandles) {
+            //                    db.compactRange(columnFamilyHandle, new byte[] {},
+            // beginKeyGroupBytes);
+            //                }
+            //            }
+            //
+            //            if (clipMaxRangeRequired) {
+            //                for (ColumnFamilyHandle columnFamilyHandle : columnFamilyHandles) {
+            //                    db.compactRange(
+            //                            columnFamilyHandle,
+            //                            endKeyGroupBytes,
+            //                            // This key is larger than the current limit for key
+            // groups
+            //                            new byte[] {(byte) 0xFF, (byte) 0xFF});
+            //                }
+            //            }
         }
+    }
+
+    public static boolean isSstDataInKeyGroupRange(
+            RocksDB db, int keyGroupPrefixBytes, KeyGroupRange dbExpectedKeyGroupRange) {
+        final byte[] beginKeyGroupBytes = new byte[keyGroupPrefixBytes];
+        final byte[] endKeyGroupBytes = new byte[keyGroupPrefixBytes];
+
+        CompositeKeySerializationUtils.serializeKeyGroup(
+                dbExpectedKeyGroupRange.getStartKeyGroup(), beginKeyGroupBytes);
+
+        CompositeKeySerializationUtils.serializeKeyGroup(
+                dbExpectedKeyGroupRange.getEndKeyGroup() + 1, endKeyGroupBytes);
+
+        KeyRange dbKeyRange = getDBKeyRange(db);
+        Comparator<byte[]> comparator = UnsignedBytes.lexicographicalComparator();
+        return comparator.compare(dbKeyRange.minKey, beginKeyGroupBytes) >= 0
+                && comparator.compare(dbKeyRange.maxKey, endKeyGroupBytes) < 0;
     }
 
     private static KeyRange getDBKeyRange(RocksDB db) {

@@ -317,16 +317,27 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
                 .map(StateHandleDownloadSpec::createLocalStateHandleForDownloadedState)
                 .forEach(localKeyedStateHandles::add);
 
+        // Transfer remaining key-groups from temporary instance into base DB
+        byte[] startKeyGroupPrefixBytes = new byte[keyGroupPrefixBytes];
+        CompositeKeySerializationUtils.serializeKeyGroup(
+                keyGroupRange.getStartKeyGroup(), startKeyGroupPrefixBytes);
+
+        byte[] stopKeyGroupPrefixBytes = new byte[keyGroupPrefixBytes];
+        CompositeKeySerializationUtils.serializeKeyGroup(
+                keyGroupRange.getEndKeyGroup() + 1, stopKeyGroupPrefixBytes);
+
         try {
             // Process all state downloads
             transferRemoteStateToLocalDirectory(allDownloadSpecs);
 
             if (localKeyedStateHandles.size() > 1 && useIngestDbRestoreMode) {
                 // Optimized path for merging multiple handles with Ingest/Clip
-                rescaleClipIngestDB(localKeyedStateHandles);
+                rescaleClipIngestDB(
+                        localKeyedStateHandles, startKeyGroupPrefixBytes, stopKeyGroupPrefixBytes);
             } else {
                 // Optimized path for single handle and legacy path for merging multiple handles.
-                rescaleCopyFromTemporaryInstance(localKeyedStateHandles);
+                rescaleCopyFromTemporaryInstance(
+                        localKeyedStateHandles, startKeyGroupPrefixBytes, stopKeyGroupPrefixBytes);
             }
 
         } finally {
@@ -338,16 +349,10 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
     }
 
     private void rescaleCopyFromTemporaryInstance(
-            Collection<IncrementalLocalKeyedStateHandle> localKeyedStateHandles) throws Exception {
-
-        // Transfer remaining key-groups from temporary instance into base DB
-        byte[] startKeyGroupPrefixBytes = new byte[keyGroupPrefixBytes];
-        CompositeKeySerializationUtils.serializeKeyGroup(
-                keyGroupRange.getStartKeyGroup(), startKeyGroupPrefixBytes);
-
-        byte[] stopKeyGroupPrefixBytes = new byte[keyGroupPrefixBytes];
-        CompositeKeySerializationUtils.serializeKeyGroup(
-                keyGroupRange.getEndKeyGroup() + 1, stopKeyGroupPrefixBytes);
+            Collection<IncrementalLocalKeyedStateHandle> localKeyedStateHandles,
+            byte[] startKeyGroupPrefixBytes,
+            byte[] stopKeyGroupPrefixBytes)
+            throws Exception {
 
         // Choose the best state handle for the initial DB
         final IncrementalLocalKeyedStateHandle selectedInitialHandle =
@@ -364,59 +369,68 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
 
         for (IncrementalLocalKeyedStateHandle stateHandle : localKeyedStateHandles) {
             logger.info("Starting to restore from state handle: {} with rescaling.", stateHandle);
-
             try (RestoredDBInstance tmpRestoreDBInfo =
                             restoreTempDBInstanceFromLocalState(stateHandle);
                     RocksDBWriteBatchWrapper writeBatchWrapper =
                             new RocksDBWriteBatchWrapper(
                                     this.rocksHandle.getDb(), writeBatchSize)) {
-
-                List<ColumnFamilyDescriptor> tmpColumnFamilyDescriptors =
-                        tmpRestoreDBInfo.columnFamilyDescriptors;
-                List<ColumnFamilyHandle> tmpColumnFamilyHandles =
-                        tmpRestoreDBInfo.columnFamilyHandles;
-
-                // iterating only the requested descriptors automatically skips the default
-                // column
-                // family handle
-                for (int descIdx = 0; descIdx < tmpColumnFamilyDescriptors.size(); ++descIdx) {
-                    ColumnFamilyHandle tmpColumnFamilyHandle = tmpColumnFamilyHandles.get(descIdx);
-
-                    ColumnFamilyHandle targetColumnFamilyHandle =
-                            this.rocksHandle.getOrRegisterStateColumnFamilyHandle(
-                                            null,
-                                            tmpRestoreDBInfo.stateMetaInfoSnapshots.get(descIdx))
-                                    .columnFamilyHandle;
-
-                    try (RocksIteratorWrapper iterator =
-                            RocksDBOperationUtils.getRocksIterator(
-                                    tmpRestoreDBInfo.db,
-                                    tmpColumnFamilyHandle,
-                                    tmpRestoreDBInfo.readOptions)) {
-
-                        iterator.seek(startKeyGroupPrefixBytes);
-
-                        while (iterator.isValid()) {
-
-                            if (RocksDBIncrementalCheckpointUtils.beforeThePrefixBytes(
-                                    iterator.key(), stopKeyGroupPrefixBytes)) {
-                                writeBatchWrapper.put(
-                                        targetColumnFamilyHandle, iterator.key(), iterator.value());
-                            } else {
-                                // Since the iterator will visit the record according to the
-                                // sorted
-                                // order,
-                                // we can just break here.
-                                break;
-                            }
-
-                            iterator.next();
-                        }
-                    } // releases native iterator resources
-                }
-                logger.info(
-                        "Finished restoring from state handle: {} with rescaling.", stateHandle);
+                copyTempDbIntoBaseDb(
+                        tmpRestoreDBInfo,
+                        writeBatchWrapper,
+                        startKeyGroupPrefixBytes,
+                        stopKeyGroupPrefixBytes);
             }
+            logger.info("Finished restoring from state handle: {} with rescaling.", stateHandle);
+        }
+    }
+
+    private void copyTempDbIntoBaseDb(
+            RestoredDBInstance tmpRestoreDBInfo,
+            RocksDBWriteBatchWrapper writeBatchWrapper,
+            byte[] startKeyGroupPrefixBytes,
+            byte[] stopKeyGroupPrefixBytes)
+            throws Exception {
+
+        List<ColumnFamilyDescriptor> tmpColumnFamilyDescriptors =
+                tmpRestoreDBInfo.columnFamilyDescriptors;
+        List<ColumnFamilyHandle> tmpColumnFamilyHandles = tmpRestoreDBInfo.columnFamilyHandles;
+
+        // iterating only the requested descriptors automatically skips the default
+        // column
+        // family handle
+        for (int descIdx = 0; descIdx < tmpColumnFamilyDescriptors.size(); ++descIdx) {
+            ColumnFamilyHandle tmpColumnFamilyHandle = tmpColumnFamilyHandles.get(descIdx);
+
+            ColumnFamilyHandle targetColumnFamilyHandle =
+                    this.rocksHandle.getOrRegisterStateColumnFamilyHandle(
+                                    null, tmpRestoreDBInfo.stateMetaInfoSnapshots.get(descIdx))
+                            .columnFamilyHandle;
+
+            try (RocksIteratorWrapper iterator =
+                    RocksDBOperationUtils.getRocksIterator(
+                            tmpRestoreDBInfo.db,
+                            tmpColumnFamilyHandle,
+                            tmpRestoreDBInfo.readOptions)) {
+
+                iterator.seek(startKeyGroupPrefixBytes);
+
+                while (iterator.isValid()) {
+
+                    if (RocksDBIncrementalCheckpointUtils.beforeThePrefixBytes(
+                            iterator.key(), stopKeyGroupPrefixBytes)) {
+                        writeBatchWrapper.put(
+                                targetColumnFamilyHandle, iterator.key(), iterator.value());
+                    } else {
+                        // Since the iterator will visit the record according to the
+                        // sorted
+                        // order,
+                        // we can just break here.
+                        break;
+                    }
+
+                    iterator.next();
+                }
+            } // releases native iterator resources
         }
     }
 
@@ -426,7 +440,10 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
      * are copied into the real restore instance and then the temporary instance is discarded.
      */
     private void rescaleClipIngestDB(
-            Collection<IncrementalLocalKeyedStateHandle> localKeyedStateHandles) throws Exception {
+            Collection<IncrementalLocalKeyedStateHandle> localKeyedStateHandles,
+            byte[] startKeyGroupPrefixBytes,
+            byte[] stopKeyGroupPrefixBytes)
+            throws Exception {
 
         final Path absolutInstanceBasePath = instanceBasePath.getAbsoluteFile().toPath();
         final Path exportCfBasePath = absolutInstanceBasePath.resolve("export-cfs");
@@ -434,6 +451,8 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
 
         final Map<RegisteredStateMetaInfoBase, List<ExportImportFilesMetaData>>
                 exportedColumnFamilyMetaData = new HashMap<>();
+
+        rocksHandle.openDB();
 
         try {
             for (IncrementalLocalKeyedStateHandle stateHandle : localKeyedStateHandles) {
@@ -447,39 +466,47 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
                     List<ColumnFamilyHandle> tmpColumnFamilyHandles =
                             tmpRestoreDBInfo.columnFamilyHandles;
 
-                    // Use Range delete to clip the temp db to the target range of the backend
-                    RocksDBIncrementalCheckpointUtils.clipDBWithKeyGroupRange(
+                    if (RocksDBIncrementalCheckpointUtils.isSstDataInKeyGroupRange(
                             tmpRestoreDBInfo.db,
-                            tmpColumnFamilyHandles,
-                            keyGroupRange,
-                            stateHandle.getKeyGroupRange(),
-                            keyGroupPrefixBytes);
-
-                    // Clip all tmp db to the range specified in the corresponding state handle
-                    RocksDBIncrementalCheckpointUtils.compactSstFilesToExpectedRange(
-                            tmpRestoreDBInfo.db,
-                            tmpColumnFamilyHandles,
                             keyGroupPrefixBytes,
-                            stateHandle.getKeyGroupRange());
+                            stateHandle.getKeyGroupRange())) {
 
-                    // Export all the Column Families and store the result in
-                    // exportedColumnFamilyMetaData
-                    RocksDBIncrementalCheckpointUtils.exportColumnFamilies(
-                            tmpRestoreDBInfo.db,
-                            tmpColumnFamilyHandles,
-                            tmpRestoreDBInfo.stateMetaInfoSnapshots,
-                            exportCfBasePath,
-                            exportedColumnFamilyMetaData);
+                        // Use Range delete to clip the temp db to the target range of the backend
+                        RocksDBIncrementalCheckpointUtils.clipDBWithKeyGroupRange(
+                                tmpRestoreDBInfo.db,
+                                tmpColumnFamilyHandles,
+                                keyGroupRange,
+                                stateHandle.getKeyGroupRange(),
+                                keyGroupPrefixBytes);
+
+                        // Export all the Column Families and store the result in
+                        // exportedColumnFamilyMetaData
+                        RocksDBIncrementalCheckpointUtils.exportColumnFamilies(
+                                tmpRestoreDBInfo.db,
+                                tmpColumnFamilyHandles,
+                                tmpRestoreDBInfo.stateMetaInfoSnapshots,
+                                exportCfBasePath,
+                                exportedColumnFamilyMetaData);
+                    } else {
+                        // Must copy
+                        try (RocksDBWriteBatchWrapper writeBatchWrapper =
+                                new RocksDBWriteBatchWrapper(
+                                        this.rocksHandle.getDb(), writeBatchSize)) {
+                            copyTempDbIntoBaseDb(
+                                    tmpRestoreDBInfo,
+                                    writeBatchWrapper,
+                                    startKeyGroupPrefixBytes,
+                                    stopKeyGroupPrefixBytes);
+                        }
+                    }
                 }
                 logger.info(
                         "Finished exporting column family from state handle: {} for rescaling.",
                         stateHandle);
             }
 
-            // Open the target RocksDB and import the exported column families
-            this.rocksHandle.openDB();
             exportedColumnFamilyMetaData.forEach(
-                    this.rocksHandle::registerStateColumnFamilyHandleWithImport);
+                    rocksHandle::registerStateColumnFamilyHandleWithImport);
             logger.info(
                     "Finished importing exported column families into target DB for rescaling.");
         } finally {
