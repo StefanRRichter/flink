@@ -169,23 +169,8 @@ public class RocksDBIncrementalCheckpointUtils {
         }
     }
 
-    /**
-     * Clips and compacts the given database to the given key-group range. Any entries outside this
-     * range will be completely deleted (including tombstones).
-     *
-     * @param db the target need to be clipped.
-     * @param columnFamilyHandles the column family need to be clipped.
-     * @param keyGroupPrefixBytes the number of bytes required to represent all key-groups under the
-     *     current max parallelism.
-     * @param dbExpectedKeyGroupRange the key-group range the rocksdb instance.
-     */
-    public static void compactSstFilesToExpectedRange(
-            RocksDB db,
-            List<ColumnFamilyHandle> columnFamilyHandles,
-            int keyGroupPrefixBytes,
-            KeyGroupRange dbExpectedKeyGroupRange)
-            throws Exception {
-
+    public static boolean isSstDataInKeyGroupRange(
+            RocksDB db, int keyGroupPrefixBytes, KeyGroupRange dbExpectedKeyGroupRange) {
         final byte[] beginKeyGroupBytes = new byte[keyGroupPrefixBytes];
         final byte[] endKeyGroupBytes = new byte[keyGroupPrefixBytes];
 
@@ -195,34 +180,10 @@ public class RocksDBIncrementalCheckpointUtils {
         CompositeKeySerializationUtils.serializeKeyGroup(
                 dbExpectedKeyGroupRange.getEndKeyGroup() + 1, endKeyGroupBytes);
 
-        Comparator<byte[]> comparator = UnsignedBytes.lexicographicalComparator();
         KeyRange dbKeyRange = getDBKeyRange(db);
-
-        boolean clipMinRangeRequired =
-                comparator.compare(dbKeyRange.minKey, beginKeyGroupBytes) < 0;
-        boolean clipMaxRangeRequired = comparator.compare(dbKeyRange.maxKey, endKeyGroupBytes) >= 0;
-
-        if (clipMinRangeRequired || clipMaxRangeRequired) {
-            for (ColumnFamilyHandle columnFamilyHandle : columnFamilyHandles) {
-                db.clipColumnFamily(columnFamilyHandle, beginKeyGroupBytes, endKeyGroupBytes);
-            }
-
-            if (clipMinRangeRequired) {
-                for (ColumnFamilyHandle columnFamilyHandle : columnFamilyHandles) {
-                    db.compactRange(columnFamilyHandle, new byte[] {}, beginKeyGroupBytes);
-                }
-            }
-
-            if (clipMaxRangeRequired) {
-                for (ColumnFamilyHandle columnFamilyHandle : columnFamilyHandles) {
-                    db.compactRange(
-                            columnFamilyHandle,
-                            endKeyGroupBytes,
-                            // This key is larger than the current limit for key groups
-                            new byte[] {(byte) 0xFF, (byte) 0xFF});
-                }
-            }
-        }
+        Comparator<byte[]> comparator = UnsignedBytes.lexicographicalComparator();
+        return comparator.compare(dbKeyRange.minKey, beginKeyGroupBytes) >= 0
+                && comparator.compare(dbKeyRange.maxKey, endKeyGroupBytes) < 0;
     }
 
     private static KeyRange getDBKeyRange(RocksDB db) {
