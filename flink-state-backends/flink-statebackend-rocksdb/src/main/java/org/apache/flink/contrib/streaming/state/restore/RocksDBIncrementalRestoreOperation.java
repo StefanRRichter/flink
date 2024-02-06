@@ -372,17 +372,17 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
         // Init the base DB instance with the initial state
         initBaseDBForRescaling(selectedInitialHandle);
 
-        for (IncrementalLocalKeyedStateHandle stateHandle : localKeyedStateHandles) {
-            try (RestoredDBInstance tmpRestoreDBInfo =
-                            restoreTempDBInstanceFromLocalState(stateHandle);
-                    RocksDBWriteBatchWrapper writeBatchWrapper =
-                            new RocksDBWriteBatchWrapper(
-                                    this.rocksHandle.getDb(), writeBatchSize)) {
-                copyTempDbIntoBaseDb(
-                        tmpRestoreDBInfo,
-                        writeBatchWrapper,
-                        startKeyGroupPrefixBytes,
-                        stopKeyGroupPrefixBytes);
+        try (RocksDBWriteBatchWrapper writeBatchWrapper =
+                new RocksDBWriteBatchWrapper(this.rocksHandle.getDb(), writeBatchSize)) {
+            for (IncrementalLocalKeyedStateHandle stateHandle : localKeyedStateHandles) {
+                try (RestoredDBInstance tmpRestoreDBInfo =
+                        restoreTempDBInstanceFromLocalState(stateHandle)) {
+                    copyTempDbIntoBaseDb(
+                            tmpRestoreDBInfo,
+                            writeBatchWrapper,
+                            startKeyGroupPrefixBytes,
+                            stopKeyGroupPrefixBytes);
+                }
             }
         }
     }
