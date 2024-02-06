@@ -270,14 +270,19 @@ public class RocksDBConfigurableOptions implements Serializable {
             key("state.backend.rocksdb.incremental-restore-instance-buffer-size")
                     .intType()
                     .defaultValue(4)
-                    .withDescription("TODO");
+                    .withDescription(
+                            "The maximum number of open temporary RocksDB instances per backend in the lookahead buffer"
+                                    + " during incremental restore with USE_INGEST_DB_RESTORE_MODE = true. Larger buffers"
+                                    + " allow to potentially detect more state handles that can be imported directly"
+                                    + " before we need to fall back to copy.");
 
     public static final ConfigOption<Boolean> USE_INGEST_DB_RESTORE_MODE =
             key("state.backend.rocksdb.use-ingest-db-restore-mode")
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "A recovery mode that directly clips and ingests multiple DBs during state recovery. ");
+                            "A recovery mode that directly clips and ingests multiple DBs during state recovery if the keys"
+                                    + " in the SST files does not exceed the declared key-group range. ");
 
     static final ConfigOption<?>[] CANDIDATE_CONFIGS =
             new ConfigOption<?>[] {
