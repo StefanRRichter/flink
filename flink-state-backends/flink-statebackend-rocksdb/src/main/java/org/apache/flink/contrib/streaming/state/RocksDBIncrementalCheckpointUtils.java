@@ -51,7 +51,7 @@ import java.util.UUID;
 /** Utils for RocksDB Incremental Checkpoint. */
 public class RocksDBIncrementalCheckpointUtils {
     /**
-     * Evaluates state handle's "score" regarding to the target range when choosing the best state
+     * Evaluates state handle's "score" regarding the target range when choosing the best state
      * handle to init the initial db for recovery, if the overlap fraction is less than
      * overlapFractionThreshold, then just return {@code Score.MIN} to mean the handle has no chance
      * to be the initial handle.
@@ -169,6 +169,10 @@ public class RocksDBIncrementalCheckpointUtils {
         }
     }
 
+    /**
+     * Returns true, if all entries in the sst files of the given DB is strictly within the expected
+     * key-group range for the DB.
+     */
     public static boolean isSstDataInKeyGroupRange(
             RocksDB db, int keyGroupPrefixBytes, KeyGroupRange dbExpectedKeyGroupRange) {
         final byte[] beginKeyGroupBytes = new byte[keyGroupPrefixBytes];
@@ -186,6 +190,7 @@ public class RocksDBIncrementalCheckpointUtils {
                 && comparator.compare(dbKeyRange.maxKey, endKeyGroupBytes) < 0;
     }
 
+    /** Returns a pair of minimum and maximum key in the sst files of the given database. */
     private static KeyRange getDBKeyRange(RocksDB db) {
         final Comparator<byte[]> comparator = UnsignedBytes.lexicographicalComparator();
         final List<LiveFileMetaData> liveFilesMetaData = db.getLiveFilesMetaData();

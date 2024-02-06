@@ -76,6 +76,7 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.Function;
 
+import static org.apache.flink.contrib.streaming.state.RocksDBConfigurableOptions.INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE;
 import static org.apache.flink.contrib.streaming.state.RocksDBConfigurableOptions.RESTORE_OVERLAP_FRACTION_THRESHOLD;
 import static org.apache.flink.contrib.streaming.state.RocksDBConfigurableOptions.USE_INGEST_DB_RESTORE_MODE;
 import static org.apache.flink.util.Preconditions.checkArgument;
@@ -125,6 +126,8 @@ public class RocksDBKeyedStateBackendBuilder<K> extends AbstractKeyedStateBacken
             RocksDBConfigurableOptions.WRITE_BATCH_SIZE.defaultValue().getBytes();
 
     private RocksDB injectedTestDB; // for testing
+    private int incrementalRestoreInstanceBufferSize =
+            INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE.defaultValue();
     private double overlapFractionThreshold = RESTORE_OVERLAP_FRACTION_THRESHOLD.defaultValue();
     private boolean useIngestDbRestoreMode = USE_INGEST_DB_RESTORE_MODE.defaultValue();
     private ColumnFamilyHandle injectedDefaultColumnFamilyHandle; // for testing
@@ -268,6 +271,13 @@ public class RocksDBKeyedStateBackendBuilder<K> extends AbstractKeyedStateBacken
     RocksDBKeyedStateBackendBuilder<K> setOverlapFractionThreshold(
             double overlapFractionThreshold) {
         this.overlapFractionThreshold = overlapFractionThreshold;
+        return this;
+    }
+
+    RocksDBKeyedStateBackendBuilder<K> setIncrementalRestoreInstanceBufferSize(
+            int incrementalRestoreInstanceBufferSize) {
+        Preconditions.checkArgument(incrementalRestoreInstanceBufferSize > 0);
+        this.incrementalRestoreInstanceBufferSize = incrementalRestoreInstanceBufferSize;
         return this;
     }
 
@@ -490,7 +500,8 @@ public class RocksDBKeyedStateBackendBuilder<K> extends AbstractKeyedStateBacken
                     writeBatchSize,
                     optionsContainer.getWriteBufferManagerCapacity(),
                     overlapFractionThreshold,
-                    useIngestDbRestoreMode);
+                    useIngestDbRestoreMode,
+                    incrementalRestoreInstanceBufferSize);
         } else if (priorityQueueConfig.getPriorityQueueStateType()
                 == EmbeddedRocksDBStateBackend.PriorityQueueStateType.HEAP) {
             return new RocksDBHeapTimersFullRestoreOperation<>(

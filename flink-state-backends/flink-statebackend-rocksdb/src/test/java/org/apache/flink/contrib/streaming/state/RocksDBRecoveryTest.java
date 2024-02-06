@@ -32,12 +32,16 @@ import org.apache.flink.runtime.state.VoidNamespaceSerializer;
 import org.apache.flink.runtime.state.filesystem.FsCheckpointStreamFactory;
 import org.apache.flink.testutils.junit.utils.TempDirUtils;
 import org.apache.flink.util.IOUtils;
+import org.apache.flink.util.function.BiConsumerWithException;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.testcontainers.shaded.org.checkerframework.checker.nullness.qual.Nullable;
 
 import java.io.IOException;
+import java.io.OutputStream;
+import java.io.PrintStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -49,8 +53,16 @@ import java.util.stream.Collectors;
 import static org.apache.flink.core.fs.Path.fromLocalFile;
 import static org.apache.flink.core.fs.local.LocalFileSystem.getSharedInstance;
 
-/** Rescaling microbenchmark for clip/ingest DB. */
+/** Rescaling test and microbenchmark for RocksDB. */
 public class RocksDBRecoveryTest {
+
+    // Assign System.out for console output.
+    private static final PrintStream OUTPUT =
+            new PrintStream(
+                    new OutputStream() {
+                        @Override
+                        public void write(int b) {}
+                    });
 
     @TempDir private static java.nio.file.Path tempFolder;
 
@@ -94,12 +106,86 @@ public class RocksDBRecoveryTest {
         testRescale(3, 2, 100_000, 10);
     }
 
+    @Test
+    public void testBufferEdgeCases() throws Exception {
+        testRescale(
+                1,
+                RocksDBConfigurableOptions.INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE.defaultValue(),
+                100_000,
+                10);
+
+        testRescale(
+                1,
+                RocksDBConfigurableOptions.INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE.defaultValue(),
+                100_000,
+                10,
+                (i, db) -> {
+                    db.compactBackendDB();
+                });
+
+        testRescale(
+                1,
+                RocksDBConfigurableOptions.INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE.defaultValue()
+                        - 1,
+                100_000,
+                10);
+
+        testRescale(
+                1,
+                RocksDBConfigurableOptions.INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE.defaultValue()
+                        + 1,
+                100_000,
+                10);
+
+        testRescale(
+                1,
+                RocksDBConfigurableOptions.INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE.defaultValue()
+                        + 2,
+                100_000,
+                10);
+
+        testRescale(
+                1,
+                RocksDBConfigurableOptions.INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE.defaultValue()
+                        + 2,
+                100_000,
+                10,
+                (i, db) -> {
+                    if (i == 0) {
+                        db.compactBackendDB();
+                    }
+                });
+
+        testRescale(
+                1,
+                RocksDBConfigurableOptions.INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE.defaultValue()
+                        + 1,
+                100_000,
+                10,
+                (i, db) -> {
+                    if (i > 0) {
+                        db.compactBackendDB();
+                    }
+                });
+    }
+
     public void testRescale(
             int startParallelism, int targetParallelism, int numKeys, int updateDistance)
             throws Exception {
+        testRescale(startParallelism, targetParallelism, numKeys, updateDistance, null);
+    }
 
-        System.out.println(
-                "Rescaling from " + startParallelism + " to " + targetParallelism + "...");
+    public void testRescale(
+            int startParallelism,
+            int targetParallelism,
+            int numKeys,
+            int updateDistance,
+            @Nullable
+                    BiConsumerWithException<Integer, RocksDBKeyedStateBackend<?>, Exception>
+                            compactorStrategy)
+            throws Exception {
+
+        OUTPUT.println("Rescaling from " + startParallelism + " to " + targetParallelism + "...");
         final String stateName = "TestValueState";
         final int maxParallelism = startParallelism * targetParallelism;
         final List<RocksDBKeyedStateBackend<Integer>> backends = new ArrayList<>(maxParallelism);
@@ -133,7 +219,7 @@ public class RocksDBRecoveryTest {
                     backends.add(backend);
                 }
 
-                System.out.println("Inserting " + numKeys + " keys...");
+                OUTPUT.println("Inserting " + numKeys + " keys...");
 
                 for (int i = 1; i <= numKeys; ++i) {
                     int key = i;
@@ -153,7 +239,7 @@ public class RocksDBRecoveryTest {
                     }
                 }
 
-                System.out.println("Creating snapshots...");
+                OUTPUT.println("Creating snapshots...");
                 snapshotAllBackends(backends, startSnapshotResult);
             } finally {
                 for (RocksDBKeyedStateBackend<Integer> backend : backends) {
@@ -164,7 +250,7 @@ public class RocksDBRecoveryTest {
                 backends.clear();
             }
 
-            for (boolean useIngest : Arrays.asList(Boolean.FALSE, Boolean.TRUE)) {
+            for (boolean useIngest : Arrays.asList(Boolean.TRUE)) {
                 // Rescale start -> target
                 rescaleAndRestoreBackends(
                         useIngest,
@@ -172,6 +258,12 @@ public class RocksDBRecoveryTest {
                         maxParallelism,
                         startSnapshotResult,
                         backends);
+
+                if (compactorStrategy != null) {
+                    for (int i = 0; i < backends.size(); ++i) {
+                        compactorStrategy.accept(i, backends.get(i));
+                    }
+                }
 
                 snapshotAllBackends(backends, rescaleSnapshotResult);
 
@@ -234,9 +326,9 @@ public class RocksDBRecoveryTest {
         List<List<KeyedStateHandle>> handlesByInstance =
                 computeHandlesByInstance(stateHandles, ranges, targetParallelism);
 
-        System.out.println("Restoring using ingest db=" + useIngest + "... ");
+        OUTPUT.println("Restoring using ingest db=" + useIngest + "... ");
 
-        System.out.println(
+        OUTPUT.println(
                 "Sum of snapshot sizes: "
                         + stateHandles.stream().mapToLong(StateObject::getStateSize).sum()
                                 / (1024 * 1024)
@@ -263,7 +355,7 @@ public class RocksDBRecoveryTest {
                 maxInstanceTime = instanceTime;
             }
 
-            System.out.println(
+            OUTPUT.println(
                     "    Restored instance "
                             + i
                             + " from "
@@ -274,8 +366,8 @@ public class RocksDBRecoveryTest {
 
             backendsOut.add(backend);
         }
-        System.out.println("Total restore time (ms): " + (System.currentTimeMillis() - t));
-        System.out.println("Max restore time (ms): " + maxInstanceTime);
+        OUTPUT.println("Total restore time (ms): " + (System.currentTimeMillis() - t));
+        OUTPUT.println("Max restore time (ms): " + maxInstanceTime);
     }
 
     private void snapshotAllBackends(

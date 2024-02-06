@@ -266,6 +266,12 @@ public class RocksDBConfigurableOptions implements Serializable {
                                     + "has a chance to be an initial handle. "
                                     + "The default value is 0.0, there is always a handle will be selected for initialization. ");
 
+    public static final ConfigOption<Integer> INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE =
+            key("state.backend.rocksdb.incremental-restore-instance-buffer-size")
+                    .intType()
+                    .defaultValue(4)
+                    .withDescription("TODO");
+
     public static final ConfigOption<Boolean> USE_INGEST_DB_RESTORE_MODE =
             key("state.backend.rocksdb.use-ingest-db-restore-mode")
                     .booleanType()
@@ -297,7 +303,8 @@ public class RocksDBConfigurableOptions implements Serializable {
                 USE_BLOOM_FILTER,
                 BLOOM_FILTER_BITS_PER_KEY,
                 BLOOM_FILTER_BLOCK_BASED_MODE,
-                RESTORE_OVERLAP_FRACTION_THRESHOLD
+                RESTORE_OVERLAP_FRACTION_THRESHOLD,
+                INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE
             };
 
     private static final Set<ConfigOption<?>> POSITIVE_INT_CONFIG_SET =
@@ -306,7 +313,8 @@ public class RocksDBConfigurableOptions implements Serializable {
                             MAX_BACKGROUND_THREADS,
                             LOG_FILE_NUM,
                             MAX_WRITE_BUFFER_NUMBER,
-                            MIN_WRITE_BUFFER_NUMBER_TO_MERGE));
+                            MIN_WRITE_BUFFER_NUMBER_TO_MERGE,
+                            INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE));
 
     private static final Set<ConfigOption<?>> SIZE_CONFIG_SET =
             new HashSet<>(

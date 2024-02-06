@@ -70,6 +70,7 @@ import org.apache.flink.util.StateMigrationException;
 
 import org.rocksdb.ColumnFamilyHandle;
 import org.rocksdb.ColumnFamilyOptions;
+import org.rocksdb.CompactRangeOptions;
 import org.rocksdb.ReadOptions;
 import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
@@ -993,5 +994,21 @@ public class RocksDBKeyedStateBackend<K> extends AbstractKeyedStateBackend<K> {
     @Nonnegative
     long getWriteBatchSize() {
         return writeBatchSize;
+    }
+
+    @VisibleForTesting
+    void compactBackendDB() throws RocksDBException {
+        try (CompactRangeOptions compactionOptions =
+                new CompactRangeOptions()
+                        .setBottommostLevelCompaction(
+                                CompactRangeOptions.BottommostLevelCompaction.kForceOptimized)) {
+            for (RocksDbKvStateInfo stateInfo : kvStateInformation.values()) {
+                db.compactRange(
+                        stateInfo.columnFamilyHandle,
+                        new byte[] {},
+                        new byte[] {(byte) 0xFF, (byte) 0xFF},
+                        compactionOptions);
+            }
+        }
     }
 }
