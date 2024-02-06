@@ -250,7 +250,7 @@ public class RocksDBRecoveryTest {
                 backends.clear();
             }
 
-            for (boolean useIngest : Arrays.asList(Boolean.TRUE)) {
+            for (boolean useIngest : Arrays.asList(Boolean.FALSE, Boolean.TRUE)) {
                 // Rescale start -> target
                 rescaleAndRestoreBackends(
                         useIngest,
