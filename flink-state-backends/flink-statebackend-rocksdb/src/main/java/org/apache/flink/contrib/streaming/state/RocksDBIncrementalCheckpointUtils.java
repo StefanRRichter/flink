@@ -41,7 +41,6 @@ import javax.annotation.Nullable;
 import java.io.File;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
@@ -100,9 +99,11 @@ public class RocksDBIncrementalCheckpointUtils {
         }
 
         @Override
-        public int compareTo(@Nonnull Score other) {
-            return Comparator.comparing(Score::getIntersectGroupRange)
-                    .thenComparing(Score::getOverlapFraction)
+        public int compareTo(@Nullable Score other) {
+            return Comparator.nullsFirst(
+                            Comparator.comparing(Score::getIntersectGroupRange)
+                                    .thenComparing(Score::getIntersectGroupRange)
+                                    .thenComparing(Score::getOverlapFraction))
                     .compare(this, other);
         }
     }
@@ -279,28 +280,44 @@ public class RocksDBIncrementalCheckpointUtils {
      */
     @Nullable
     public static <T extends KeyedStateHandle> T chooseTheBestStateHandleForInitial(
-            @Nonnull Collection<T> restoreStateHandles,
+            @Nonnull List<T> restoreStateHandles,
             @Nonnull KeyGroupRange targetKeyGroupRange,
             double overlapFractionThreshold) {
 
-        // Shortcut for a common case (scale out)
-        if (restoreStateHandles.size() == 1) {
-            return restoreStateHandles.iterator().next();
+        int pos =
+                findTheBestStateHandleForInitial(
+                        restoreStateHandles, targetKeyGroupRange, overlapFractionThreshold);
+        return pos >= 0 ? restoreStateHandles.get(pos) : null;
+    }
+
+    public static <T extends KeyedStateHandle> int findTheBestStateHandleForInitial(
+            @Nonnull List<T> restoreStateHandles,
+            @Nonnull KeyGroupRange targetKeyGroupRange,
+            double overlapFractionThreshold) {
+
+        if (restoreStateHandles.isEmpty()) {
+            return -1;
         }
 
-        T bestStateHandle = null;
+        // Shortcut for a common case (scale out)
+        if (restoreStateHandles.size() == 1) {
+            return 0;
+        }
+
+        int currentPos = 0;
+        int bestHandlePos = 0;
         Score bestScore = Score.MIN;
         for (T rawStateHandle : restoreStateHandles) {
             Score handleScore =
                     stateHandleEvaluator(
                             rawStateHandle, targetKeyGroupRange, overlapFractionThreshold);
-            if (bestStateHandle == null || handleScore.compareTo(bestScore) > 0) {
-                bestStateHandle = rawStateHandle;
+            if (handleScore.compareTo(bestScore) > 0) {
+                bestHandlePos = currentPos;
                 bestScore = handleScore;
             }
+            ++currentPos;
         }
-
-        return bestStateHandle;
+        return bestHandlePos;
     }
 
     private static final class KeyRange {

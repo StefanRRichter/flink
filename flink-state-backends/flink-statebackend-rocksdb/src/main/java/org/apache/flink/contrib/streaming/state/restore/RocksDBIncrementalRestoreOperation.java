@@ -354,7 +354,7 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
     }
 
     private void rescaleCopyFromTemporaryInstance(
-            Collection<IncrementalLocalKeyedStateHandle> localKeyedStateHandles,
+            List<IncrementalLocalKeyedStateHandle> localKeyedStateHandles,
             byte[] startKeyGroupPrefixBytes,
             byte[] stopKeyGroupPrefixBytes)
             throws Exception {
@@ -450,7 +450,7 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
      * are copied into the real restore instance and then the temporary instance is discarded.
      */
     private void rescaleClipIngestDB(
-            Collection<IncrementalLocalKeyedStateHandle> localKeyedStateHandles,
+            List<IncrementalLocalKeyedStateHandle> localKeyedStateHandles,
             byte[] startKeyGroupPrefixBytes,
             byte[] stopKeyGroupPrefixBytes)
             throws Exception {
@@ -462,12 +462,17 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
         final Map<RegisteredStateMetaInfoBase, List<ExportImportFilesMetaData>>
                 exportedColumnFamilyMetaData = new HashMap<>();
 
-        final List<IncrementalLocalKeyedStateHandle> restoreHandles;
-        if (localKeyedStateHandles instanceof ArrayList) {
-            restoreHandles = (List<IncrementalLocalKeyedStateHandle>) localKeyedStateHandles;
-        } else {
-            restoreHandles = new ArrayList<>(localKeyedStateHandles);
-        }
+        // Choose the best state handle for the initial DB
+        final int selectedInitialHandlePos =
+                RocksDBIncrementalCheckpointUtils.findTheBestStateHandleForInitial(
+                        localKeyedStateHandles, keyGroupRange, overlapFractionThreshold);
+
+        // Move the selected handle to the end of the list so that we can always fall back to
+        // it in case we need to open the base DB from a handle.
+        Collections.swap(
+                localKeyedStateHandles,
+                selectedInitialHandlePos,
+                localKeyedStateHandles.size() - 1);
 
         // This buffer holds open temporary RocksDB instances that we create from individual handles
         // and acts as a lookahead buffer, so that we don't need to immediately give up on
@@ -482,10 +487,11 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
             // that can be imported and must resort to the copy approach. Then we can open the base
             // DB from the skipped handle and save one copy.
             int skipLastHandle = 1;
-            while (restoreIndex < (restoreHandles.size() - skipLastHandle)
+            while (restoreIndex < (localKeyedStateHandles.size() - skipLastHandle)
                     && tmpInstanceBuffer.size() < incrementalRestoreInstanceBufferSize) {
 
-                IncrementalLocalKeyedStateHandle stateHandle = restoreHandles.get(restoreIndex++);
+                IncrementalLocalKeyedStateHandle stateHandle =
+                        localKeyedStateHandles.get(restoreIndex++);
 
                 RestoredDBInstance tmpRestoreDBInfo =
                         restoreTempDBInstanceFromLocalState(stateHandle);
@@ -535,9 +541,11 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
             }
 
             if (exportedColumnFamilyMetaData.isEmpty()) {
-                // Nothing was exported, so we initialize the base DB from the next (unopened) state
-                // handle.
-                initBaseDBForRescaling(restoreHandles.get(restoreIndex++));
+                // Nothing was exported, so we initialize the base DB from the selected best handle
+                // that we moved to the end of the list. We also remove the handle from the list to
+                // avoid restoring it  twice.
+                initBaseDBForRescaling(
+                        localKeyedStateHandles.remove(localKeyedStateHandles.size() - 1));
             } else {
                 // We initialize the base DB by importing all the exported data.
                 logger.info(
@@ -554,7 +562,7 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
             // If there are temporary instances for which we detected overlap in the buffer or
             // if we have remaining unopened handles to restore, we will insert by copy via
             // temporary instances to base DB.
-            if (!tmpInstanceBuffer.isEmpty() || restoreIndex < restoreHandles.size()) {
+            if (!tmpInstanceBuffer.isEmpty() || restoreIndex < localKeyedStateHandles.size()) {
                 // Open write a batch for the base DB.
                 try (RocksDBWriteBatchWrapper writeBatchWrapper =
                         new RocksDBWriteBatchWrapper(this.rocksHandle.getDb(), writeBatchSize)) {
@@ -572,10 +580,10 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
 
                     // Open temporary instances, one by one, for the remaining handles and copy to
                     // the base DB.
-                    while (restoreIndex < restoreHandles.size()) {
+                    while (restoreIndex < localKeyedStateHandles.size()) {
                         try (RestoredDBInstance restoredDBInstance =
                                 restoreTempDBInstanceFromLocalState(
-                                        restoreHandles.get(restoreIndex++))) {
+                                        localKeyedStateHandles.get(restoreIndex++))) {
                             copyTempDbIntoBaseDb(
                                     restoredDBInstance,
                                     writeBatchWrapper,
