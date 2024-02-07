@@ -197,17 +197,19 @@ class RocksDBHandle implements AutoCloseable {
 
         Preconditions.checkState(!kvStateInformation.containsKey(stateMetaInfo.getName()));
 
-        RocksDBOperationUtils.registerKvStateInformation(
-                kvStateInformation,
-                nativeMetricMonitor,
-                stateMetaInfo.getName(),
+        RocksDbKvStateInfo stateInfo =
                 RocksDBOperationUtils.createStateInfo(
                         stateMetaInfo,
                         db,
                         columnFamilyOptionsFactory,
                         ttlCompactFiltersManager,
                         writeBufferManagerCapacity,
-                        cfMetaDataList));
+                        cfMetaDataList);
+
+        RocksDBOperationUtils.registerKvStateInformation(
+                kvStateInformation, nativeMetricMonitor, stateMetaInfo.getName(), stateInfo);
+
+        columnFamilyHandles.add(stateInfo.columnFamilyHandle);
     }
 
     /**

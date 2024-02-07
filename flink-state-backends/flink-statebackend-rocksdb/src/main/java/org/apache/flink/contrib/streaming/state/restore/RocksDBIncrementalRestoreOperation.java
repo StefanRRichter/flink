@@ -482,6 +482,8 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
                 new ArrayDeque<>(incrementalRestoreInstanceBufferSize);
 
         try {
+            int minExportKeyGroup = Integer.MAX_VALUE;
+            int maxExportKeyGroup = Integer.MIN_VALUE;
             int restoreIndex = 0;
             // Initially, we skip the last handle for the case that we don't find any temporary DB
             // that can be imported and must resort to the copy approach. Then we can open the base
@@ -509,13 +511,6 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
                     logger.info(
                             "Exporting state handle {} for rescaling with Clip/Ingest DB.",
                             stateHandle);
-                    // Use Range delete to clip the temp db to the target range of the backend
-                    RocksDBIncrementalCheckpointUtils.clipDBWithKeyGroupRange(
-                            tmpRestoreDBInfo.db,
-                            tmpColumnFamilyHandles,
-                            keyGroupRange,
-                            stateHandle.getKeyGroupRange(),
-                            keyGroupPrefixBytes);
 
                     // Export all the Column Families and store the result in
                     // exportedColumnFamilyMetaData
@@ -534,18 +529,30 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
                     // keep a spare handle from which we initially create the DB.
                     skipLastHandle = 0;
 
+                    minExportKeyGroup =
+                            Math.min(
+                                    minExportKeyGroup,
+                                    stateHandle.getKeyGroupRange().getStartKeyGroup());
+                    maxExportKeyGroup =
+                            Math.max(
+                                    maxExportKeyGroup,
+                                    stateHandle.getKeyGroupRange().getEndKeyGroup());
+
                     logger.info(
                             "Done exporting state handle {} for rescaling with Clip/Ingest DB.",
                             stateHandle);
                 }
             }
 
+            final KeyGroupRange importedKeyGroupsRange;
             if (exportedColumnFamilyMetaData.isEmpty()) {
                 // Nothing was exported, so we initialize the base DB from the selected best handle
                 // that we moved to the end of the list. We also remove the handle from the list to
                 // avoid restoring it  twice.
-                initBaseDBForRescaling(
-                        localKeyedStateHandles.remove(localKeyedStateHandles.size() - 1));
+                IncrementalLocalKeyedStateHandle initialHandle =
+                        localKeyedStateHandles.remove(localKeyedStateHandles.size() - 1);
+                restoreBaseDBFromLocalState(initialHandle);
+                importedKeyGroupsRange = initialHandle.getKeyGroupRange();
             } else {
                 // We initialize the base DB by importing all the exported data.
                 logger.info(
@@ -554,10 +561,19 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
                 rocksHandle.openDB();
                 exportedColumnFamilyMetaData.forEach(
                         rocksHandle::registerStateColumnFamilyHandleWithImport);
+                importedKeyGroupsRange = new KeyGroupRange(minExportKeyGroup, maxExportKeyGroup);
                 logger.info(
                         "Done importing {} exported state handles for rescaling with Clip/Ingest DB.",
                         exportedColumnFamilyMetaData.size());
             }
+
+            // Use Range delete to clip the temp db to the target range of the backend
+            RocksDBIncrementalCheckpointUtils.clipDBWithKeyGroupRange(
+                    rocksHandle.getDb(),
+                    rocksHandle.getColumnFamilyHandles(),
+                    keyGroupRange,
+                    importedKeyGroupsRange,
+                    keyGroupPrefixBytes);
 
             // If there are temporary instances for which we detected overlap in the buffer or
             // if we have remaining unopened handles to restore, we will insert by copy via
@@ -593,6 +609,7 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
                     }
                 }
             }
+
         } finally {
             // Close native RocksDB objects
             exportedColumnFamilyMetaData.values().forEach(IOUtils::closeAllQuietly);
