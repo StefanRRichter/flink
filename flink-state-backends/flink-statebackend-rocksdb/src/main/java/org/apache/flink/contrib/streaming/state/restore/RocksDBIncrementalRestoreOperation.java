@@ -51,6 +51,8 @@ import org.apache.flink.util.FileUtils;
 import org.apache.flink.util.IOUtils;
 import org.apache.flink.util.Preconditions;
 import org.apache.flink.util.StateMigrationException;
+import org.apache.flink.util.concurrent.FutureUtils;
+import org.apache.flink.util.function.RunnableWithException;
 
 import org.rocksdb.ColumnFamilyDescriptor;
 import org.rocksdb.ColumnFamilyHandle;
@@ -71,10 +73,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -82,7 +82,11 @@ import java.util.Objects;
 import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import static org.apache.flink.runtime.state.StateUtil.unexpectedStateHandleException;
 
@@ -113,7 +117,7 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
 
     private final boolean useIngestDbRestoreMode;
 
-    private final int incrementalRestoreInstanceBufferSize;
+    private final boolean asyncCompactAfterRescale;
 
     public RocksDBIncrementalRestoreOperation(
             String operatorIdentifier,
@@ -137,7 +141,7 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
             Long writeBufferManagerCapacity,
             double overlapFractionThreshold,
             boolean useIngestDbRestoreMode,
-            int incrementalRestoreInstanceBufferSize) {
+            boolean asyncCompactAfterRescale) {
         this.rocksHandle =
                 new RocksDBHandle(
                         kvStateInformation,
@@ -164,7 +168,7 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
         this.keySerializerProvider = keySerializerProvider;
         this.userCodeClassLoader = userCodeClassLoader;
         this.useIngestDbRestoreMode = useIngestDbRestoreMode;
-        this.incrementalRestoreInstanceBufferSize = incrementalRestoreInstanceBufferSize;
+        this.asyncCompactAfterRescale = asyncCompactAfterRescale;
     }
 
     /** Root method that branches for different implementations of {@link KeyedStateHandle}. */
@@ -175,53 +179,457 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
             return null;
         }
 
-        final KeyedStateHandle theFirstStateHandle = restoreStateHandles.iterator().next();
+        final List<StateHandleDownloadSpec> allDownloadSpecs =
+                new ArrayList<>(restoreStateHandles.size());
 
-        boolean isRescaling =
-                (restoreStateHandles.size() > 1
-                        || !Objects.equals(theFirstStateHandle.getKeyGroupRange(), keyGroupRange));
+        final List<IncrementalLocalKeyedStateHandle> localKeyedStateHandles =
+                new ArrayList<>(restoreStateHandles.size());
 
-        if (isRescaling) {
-            restoreWithRescaling(restoreStateHandles);
-        } else {
-            restoreWithoutRescaling(theFirstStateHandle);
+        final Path absolutInstanceBasePath = instanceBasePath.getAbsoluteFile().toPath();
+
+        try {
+            prepareStateHandleDownloadsToLocal(
+                    absolutInstanceBasePath, localKeyedStateHandles, allDownloadSpecs);
+
+            if (localKeyedStateHandles.size() == 1) {
+                // This happens if we don't rescale and for some scale out scenarios.
+                initBaseDBFromSingleStateHandle(localKeyedStateHandles.get(0));
+            } else {
+                // This happens for all scale ins and some scale outs.
+                restoreFromMultipleStateHandles(localKeyedStateHandles);
+            }
+
+            CompletableFuture<Void> asyncCompactFuture = null;
+            if (asyncCompactAfterRescale) {
+                asyncCompactFuture =
+                        RocksDBIncrementalCheckpointUtils.createRangeCompactionTaskIfNeeded(
+                                        rocksHandle.getDb(),
+                                        rocksHandle.getColumnFamilyHandles(),
+                                        keyGroupPrefixBytes,
+                                        keyGroupRange)
+                                .map(
+                                        (run) -> {
+                                            RunnableWithException runWithLogging =
+                                                    () -> {
+                                                        long t = System.currentTimeMillis();
+                                                        logger.info(
+                                                                "Starting async compaction after restore for backend {} in operator {}",
+                                                                backendUID,
+                                                                operatorIdentifier);
+                                                        try {
+                                                            run.run();
+                                                            logger.info(
+                                                                    "Completed async compaction after restore for backend {} in operator {} after {} ms.",
+                                                                    backendUID,
+                                                                    operatorIdentifier,
+                                                                    System.currentTimeMillis() - t);
+                                                        } catch (Exception ex) {
+                                                            logger.info(
+                                                                    "Failed async compaction after restore for backend {} in operator {} after {} ms.",
+                                                                    backendUID,
+                                                                    operatorIdentifier,
+                                                                    System.currentTimeMillis() - t,
+                                                                    ex);
+                                                            throw ex;
+                                                        }
+                                                    };
+                                            ExecutorService executorService =
+                                                    Executors.newSingleThreadExecutor();
+                                            CompletableFuture<Void> resultFuture =
+                                                    FutureUtils.runAsync(
+                                                            runWithLogging, executorService);
+                                            executorService.shutdown();
+                                            return resultFuture;
+                                        })
+                                .orElse(null);
+            }
+
+            return new RocksDBRestoreResult(
+                    this.rocksHandle.getDb(),
+                    this.rocksHandle.getDefaultColumnFamilyHandle(),
+                    this.rocksHandle.getNativeMetricMonitor(),
+                    lastCompletedCheckpointId,
+                    backendUID,
+                    restoredSstFiles,
+                    asyncCompactFuture);
+        } finally {
+            // Cleanup all download directories
+            allDownloadSpecs.stream()
+                    .map(StateHandleDownloadSpec::getDownloadDestination)
+                    .forEach(this::cleanUpPathQuietly);
         }
-        return new RocksDBRestoreResult(
-                this.rocksHandle.getDb(),
-                this.rocksHandle.getDefaultColumnFamilyHandle(),
-                this.rocksHandle.getNativeMetricMonitor(),
-                lastCompletedCheckpointId,
-                backendUID,
-                restoredSstFiles);
     }
 
-    /** Recovery from a single remote incremental state without rescaling. */
+    /**
+     * Prepares the download of all {@link IncrementalRemoteKeyedStateHandle}s to {@link
+     * IncrementalLocalKeyedStateHandle}s by creating the download specs and already converting the
+     * handle type.
+     *
+     * @param absolutInstanceBasePath the base path of the restoring DB instance as absolute path.
+     * @param localKeyedStateHandlesOut the output parameter for the created {@link
+     *     IncrementalLocalKeyedStateHandle}s.
+     * @param allDownloadSpecsOut output parameter for the created download specs.
+     * @throws Exception if an unexpected state handle type is passed as argument.
+     */
     @SuppressWarnings("unchecked")
-    private void restoreWithoutRescaling(KeyedStateHandle keyedStateHandle) throws Exception {
-        logger.info(
-                "Starting to restore from state handle: {} without rescaling.", keyedStateHandle);
-        if (keyedStateHandle instanceof IncrementalRemoteKeyedStateHandle) {
-            IncrementalRemoteKeyedStateHandle incrementalRemoteKeyedStateHandle =
-                    (IncrementalRemoteKeyedStateHandle) keyedStateHandle;
-            restorePreviousIncrementalFilesStatus(incrementalRemoteKeyedStateHandle);
-            restoreBaseDBFromRemoteState(incrementalRemoteKeyedStateHandle);
-        } else if (keyedStateHandle instanceof IncrementalLocalKeyedStateHandle) {
-            IncrementalLocalKeyedStateHandle incrementalLocalKeyedStateHandle =
-                    (IncrementalLocalKeyedStateHandle) keyedStateHandle;
-            restorePreviousIncrementalFilesStatus(incrementalLocalKeyedStateHandle);
-            restoreBaseDBFromLocalState(incrementalLocalKeyedStateHandle);
-        } else {
-            throw unexpectedStateHandleException(
-                    new Class[] {
-                        IncrementalRemoteKeyedStateHandle.class,
-                        IncrementalLocalKeyedStateHandle.class
-                    },
-                    keyedStateHandle.getClass());
+    private void prepareStateHandleDownloadsToLocal(
+            Path absolutInstanceBasePath,
+            List<IncrementalLocalKeyedStateHandle> localKeyedStateHandlesOut,
+            List<StateHandleDownloadSpec> allDownloadSpecsOut)
+            throws Exception {
+        // Prepare and collect all the download request to pull remote state to a local directory
+        for (KeyedStateHandle stateHandle : restoreStateHandles) {
+            if (stateHandle instanceof IncrementalRemoteKeyedStateHandle) {
+                StateHandleDownloadSpec downloadRequest =
+                        new StateHandleDownloadSpec(
+                                (IncrementalRemoteKeyedStateHandle) stateHandle,
+                                absolutInstanceBasePath.resolve(UUID.randomUUID().toString()));
+                allDownloadSpecsOut.add(downloadRequest);
+            } else if (stateHandle instanceof IncrementalLocalKeyedStateHandle) {
+                localKeyedStateHandlesOut.add((IncrementalLocalKeyedStateHandle) stateHandle);
+            } else {
+                throw unexpectedStateHandleException(
+                        new Class[] {
+                            IncrementalRemoteKeyedStateHandle.class,
+                            IncrementalLocalKeyedStateHandle.class
+                        },
+                        stateHandle.getClass());
+            }
         }
-        logger.info(
-                "Finished restoring from state handle: {} without rescaling.", keyedStateHandle);
+
+        allDownloadSpecsOut.stream()
+                .map(StateHandleDownloadSpec::createLocalStateHandleForDownloadedState)
+                .forEach(localKeyedStateHandlesOut::add);
+
+        transferRemoteStateToLocalDirectory(allDownloadSpecsOut);
     }
 
+    /**
+     * Initializes the base DB that we restore from a single local state handle.
+     *
+     * @param stateHandle the state handle to restore the base DB from.
+     * @throws Exception on any error during restore.
+     */
+    private void initBaseDBFromSingleStateHandle(IncrementalLocalKeyedStateHandle stateHandle)
+            throws Exception {
+
+        logger.info(
+                "Starting to restore Base DB in backend with range {} in operator {} from selected state handle {}.",
+                keyGroupRange,
+                operatorIdentifier,
+                stateHandle);
+
+        // Restore base DB from selected initial handle
+        restoreBaseDBFromLocalState(stateHandle);
+
+        KeyGroupRange stateHandleKeyGroupRange = stateHandle.getKeyGroupRange();
+
+        // Check if the key-groups range has changed.
+        if (Objects.equals(stateHandleKeyGroupRange, keyGroupRange)) {
+            // This is the case if we didn't rescale, so we can restore all the info from the
+            // previous backend instance (backend id and incremental checkpoint history).
+            restorePreviousIncrementalFilesStatus(stateHandle);
+        } else {
+            // If the key-groups don't match, this was a scale out, and we need to clip the
+            // key-groups range of the db to the target range for this backend.
+            try {
+                RocksDBIncrementalCheckpointUtils.clipDBWithKeyGroupRange(
+                        this.rocksHandle.getDb(),
+                        this.rocksHandle.getColumnFamilyHandles(),
+                        keyGroupRange,
+                        stateHandleKeyGroupRange,
+                        keyGroupPrefixBytes);
+            } catch (RocksDBException e) {
+                String errMsg = "Failed to clip DB after initialization.";
+                logger.error(errMsg, e);
+                throw new BackendBuildingException(errMsg, e);
+            }
+        }
+        logger.info(
+                "Completed restoring backend with range {} in operator {} from selected state handle.",
+                keyGroupRange,
+                operatorIdentifier);
+    }
+
+    /**
+     * Initializes the base DB that we restore from a list of multiple local state handles.
+     *
+     * @param localKeyedStateHandles the list of state handles to restore the base DB from.
+     * @throws Exception on any error during restore.
+     */
+    private void restoreFromMultipleStateHandles(
+            List<IncrementalLocalKeyedStateHandle> localKeyedStateHandles) throws Exception {
+
+        logger.info(
+                "Starting to restore backend with range {} in operator {} from multiple state handles {} with useIngestDbRestoreMode = {}.",
+                keyGroupRange,
+                operatorIdentifier,
+                localKeyedStateHandles,
+                useIngestDbRestoreMode);
+
+        byte[] startKeyGroupPrefixBytes = new byte[keyGroupPrefixBytes];
+        CompositeKeySerializationUtils.serializeKeyGroup(
+                keyGroupRange.getStartKeyGroup(), startKeyGroupPrefixBytes);
+
+        byte[] stopKeyGroupPrefixBytes = new byte[keyGroupPrefixBytes];
+        CompositeKeySerializationUtils.serializeKeyGroup(
+                keyGroupRange.getEndKeyGroup() + 1, stopKeyGroupPrefixBytes);
+
+        if (useIngestDbRestoreMode) {
+            // Optimized path for merging multiple handles with Ingest/Clip
+            mergeStateHandlesWithClipAndIngest(
+                    localKeyedStateHandles, startKeyGroupPrefixBytes, stopKeyGroupPrefixBytes);
+        } else {
+            // Optimized path for single handle and legacy path for merging multiple handles.
+            mergeStateHandlesWithCopyFromTemporaryInstance(
+                    localKeyedStateHandles, startKeyGroupPrefixBytes, stopKeyGroupPrefixBytes);
+        }
+
+        logger.info(
+                "Completed restoring backend with range {} in operator {} from multiple state handles with useIngestDbRestoreMode = {}.",
+                keyGroupRange,
+                operatorIdentifier,
+                useIngestDbRestoreMode);
+    }
+
+    /**
+     * Restores the base DB by merging multiple state handles into one. This method first checks if
+     * all data to import is in the expected key-groups range and then uses import/export.
+     * Otherwise, this method falls back to copying the data using a temporary DB.
+     *
+     * @param localKeyedStateHandles the list of state handles to restore the base DB from.
+     * @param startKeyGroupPrefixBytes the min/start key of the key groups range as bytes.
+     * @param stopKeyGroupPrefixBytes the max+1/end key of the key groups range as bytes.
+     * @throws Exception on any restore error.
+     */
+    private void mergeStateHandlesWithClipAndIngest(
+            List<IncrementalLocalKeyedStateHandle> localKeyedStateHandles,
+            byte[] startKeyGroupPrefixBytes,
+            byte[] stopKeyGroupPrefixBytes)
+            throws Exception {
+
+        final Path absolutInstanceBasePath = instanceBasePath.getAbsoluteFile().toPath();
+        final Path exportCfBasePath = absolutInstanceBasePath.resolve("export-cfs");
+        Files.createDirectories(exportCfBasePath);
+
+        final Map<RegisteredStateMetaInfoBase, List<ExportImportFilesMetaData>>
+                exportedColumnFamilyMetaData = new HashMap<>(localKeyedStateHandles.size());
+
+        final List<IncrementalLocalKeyedStateHandle> notImportableHandles =
+                new ArrayList<>(localKeyedStateHandles.size());
+
+        try {
+
+            KeyGroupRange exportedSstKeyGroupsRange =
+                    exportColumnFamiliesWithSstDataInKeyGroupsRange(
+                            exportCfBasePath,
+                            localKeyedStateHandles,
+                            exportedColumnFamilyMetaData,
+                            notImportableHandles);
+
+            if (exportedColumnFamilyMetaData.isEmpty()) {
+                // Nothing coule be exported, so we fall back to
+                // #mergeStateHandlesWithCopyFromTemporaryInstance
+                mergeStateHandlesWithCopyFromTemporaryInstance(
+                        notImportableHandles, startKeyGroupPrefixBytes, stopKeyGroupPrefixBytes);
+            } else {
+                // We initialize the base DB by importing all the exported data.
+                initBaseDBFromColumnFamilyImports(
+                        exportedColumnFamilyMetaData, exportedSstKeyGroupsRange);
+                // Copy data from handles that we couldn't directly import using temporary
+                // instances.
+                copyToBaseDBUsingTempDBs(
+                        notImportableHandles, startKeyGroupPrefixBytes, stopKeyGroupPrefixBytes);
+            }
+        } finally {
+            // Close native RocksDB objects
+            exportedColumnFamilyMetaData.values().forEach(IOUtils::closeAllQuietly);
+            // Cleanup export base directory
+            cleanUpPathQuietly(exportCfBasePath);
+        }
+    }
+
+    /**
+     * Prepares the data for importing by exporting from temporary RocksDB instances. We can only
+     * import data that does not exceed the target key-groups range and skip state handles that
+     * exceed their range.
+     *
+     * @param exportCfBasePath the base path for the export files.
+     * @param localKeyedStateHandles the state handles to prepare for import.
+     * @param exportedColumnFamiliesOut output parameter for the metadata of completed exports.
+     * @param skipped output parameter for state handles that could not be exported because the data
+     *     exceeded the proclaimed range.
+     * @return the total key-groups range of the exported data.
+     * @throws Exception on any export error.
+     */
+    private KeyGroupRange exportColumnFamiliesWithSstDataInKeyGroupsRange(
+            Path exportCfBasePath,
+            List<IncrementalLocalKeyedStateHandle> localKeyedStateHandles,
+            Map<RegisteredStateMetaInfoBase, List<ExportImportFilesMetaData>>
+                    exportedColumnFamiliesOut,
+            List<IncrementalLocalKeyedStateHandle> skipped)
+            throws Exception {
+
+        logger.info(
+                "Starting restore export for backend with range {} in operator {}.",
+                keyGroupRange,
+                operatorIdentifier);
+
+        int minExportKeyGroup = Integer.MAX_VALUE;
+        int maxExportKeyGroup = Integer.MIN_VALUE;
+        for (IncrementalLocalKeyedStateHandle stateHandle : localKeyedStateHandles) {
+            try (RestoredDBInstance tmpRestoreDBInfo =
+                    restoreTempDBInstanceFromLocalState(stateHandle)) {
+
+                List<ColumnFamilyHandle> tmpColumnFamilyHandles =
+                        tmpRestoreDBInfo.columnFamilyHandles;
+
+                // Check if the data in all SST files referenced in the handle is within the
+                // proclaimed key-groups range of the handle.
+                if (RocksDBIncrementalCheckpointUtils.isSstDataInKeyGroupRange(
+                        tmpRestoreDBInfo.db, keyGroupPrefixBytes, stateHandle.getKeyGroupRange())) {
+
+                    logger.debug(
+                            "Exporting state handle {} for backend with range {} in operator {}.",
+                            stateHandle,
+                            keyGroupRange,
+                            operatorIdentifier);
+
+                    List<RegisteredStateMetaInfoBase> registeredStateMetaInfoBases =
+                            tmpRestoreDBInfo.stateMetaInfoSnapshots.stream()
+                                    .map(RegisteredStateMetaInfoBase::fromMetaInfoSnapshot)
+                                    .collect(Collectors.toList());
+
+                    // Export all the Column Families and store the result in
+                    // exportedColumnFamiliesOut
+                    RocksDBIncrementalCheckpointUtils.exportColumnFamilies(
+                            tmpRestoreDBInfo.db,
+                            tmpColumnFamilyHandles,
+                            registeredStateMetaInfoBases,
+                            exportCfBasePath,
+                            exportedColumnFamiliesOut);
+
+                    minExportKeyGroup =
+                            Math.min(
+                                    minExportKeyGroup,
+                                    stateHandle.getKeyGroupRange().getStartKeyGroup());
+                    maxExportKeyGroup =
+                            Math.max(
+                                    maxExportKeyGroup,
+                                    stateHandle.getKeyGroupRange().getEndKeyGroup());
+
+                    logger.debug(
+                            "Done exporting state handle {} for backend with range {} in operator {}.",
+                            stateHandle,
+                            keyGroupRange,
+                            operatorIdentifier);
+                } else {
+                    // Actual key range in files exceeds proclaimed range, cannot import. We
+                    // will copy this handle using a temporary DB later.
+                    skipped.add(stateHandle);
+                }
+            }
+        }
+
+        logger.info(
+                "Completed restore export for backend with range {} in operator {}. Number of Exported handles: {}. Skipped handles: {}.",
+                keyGroupRange,
+                operatorIdentifier,
+                localKeyedStateHandles.size() - skipped.size(),
+                skipped);
+
+        return minExportKeyGroup <= maxExportKeyGroup
+                ? new KeyGroupRange(minExportKeyGroup, maxExportKeyGroup)
+                : KeyGroupRange.EMPTY_KEY_GROUP_RANGE;
+    }
+
+    /**
+     * Helper method that merges the data from multiple state handles into the restoring base DB by
+     * the help of copying through temporary RocksDB instances.
+     *
+     * @param localKeyedStateHandles the state handles to merge into the base DB.
+     * @param startKeyGroupPrefixBytes the min/start key of the key groups range as bytes.
+     * @param stopKeyGroupPrefixBytes the max+1/end key of the key groups range as bytes.
+     * @throws Exception on any merge error.
+     */
+    private void mergeStateHandlesWithCopyFromTemporaryInstance(
+            List<IncrementalLocalKeyedStateHandle> localKeyedStateHandles,
+            byte[] startKeyGroupPrefixBytes,
+            byte[] stopKeyGroupPrefixBytes)
+            throws Exception {
+
+        logger.info(
+                "Starting to merge state for backend with range {} in operator {} from multiple state handles using temporary instances.",
+                keyGroupRange,
+                operatorIdentifier);
+
+        // Choose the best state handle for the initial DB
+        final IncrementalLocalKeyedStateHandle selectedInitialHandle =
+                localKeyedStateHandles.remove(
+                        RocksDBIncrementalCheckpointUtils.findTheBestStateHandleForInitial(
+                                localKeyedStateHandles, keyGroupRange, overlapFractionThreshold));
+
+        Preconditions.checkNotNull(selectedInitialHandle);
+
+        // Remove the selected handle from the list so that we don't restore it twice.
+        localKeyedStateHandles.remove(selectedInitialHandle);
+
+        // Init the base DB instance with the initial state
+        initBaseDBFromSingleStateHandle(selectedInitialHandle);
+
+        // Copy remaining handles using temporary RocksDB instances
+        copyToBaseDBUsingTempDBs(
+                localKeyedStateHandles, startKeyGroupPrefixBytes, stopKeyGroupPrefixBytes);
+
+        logger.info(
+                "Completed merging state for backend with range {} in operator {} from multiple state handles using temporary instances.",
+                keyGroupRange,
+                operatorIdentifier);
+    }
+
+    /**
+     * Initializes the base DB by importing from previously exported data.
+     *
+     * @param exportedColumnFamilyMetaData the export (meta) data.
+     * @param exportKeyGroupRange the total key-groups range of the exported data.
+     * @throws Exception on import error.
+     */
+    private void initBaseDBFromColumnFamilyImports(
+            Map<RegisteredStateMetaInfoBase, List<ExportImportFilesMetaData>>
+                    exportedColumnFamilyMetaData,
+            KeyGroupRange exportKeyGroupRange)
+            throws Exception {
+
+        // We initialize the base DB by importing all the exported data.
+        logger.info(
+                "Starting to import exported state handles for backend with range {} in operator {} using Clip/Ingest DB.",
+                keyGroupRange,
+                operatorIdentifier);
+        rocksHandle.openDB();
+        exportedColumnFamilyMetaData.forEach(
+                rocksHandle::registerStateColumnFamilyHandleWithImport);
+
+        // Use Range delete to clip the temp db to the target range of the backend
+        RocksDBIncrementalCheckpointUtils.clipDBWithKeyGroupRange(
+                rocksHandle.getDb(),
+                rocksHandle.getColumnFamilyHandles(),
+                keyGroupRange,
+                exportKeyGroupRange,
+                keyGroupPrefixBytes);
+
+        logger.info(
+                "Completed importing exported state handles for backend with range {} in operator {} using Clip/Ingest DB.",
+                keyGroupRange,
+                operatorIdentifier);
+    }
+
+    /**
+     * Restores the checkpointing status and state for this backend. This can only be done if the
+     * backend was not rescaled and is therefore identical to the source backend in the previous
+     * run.
+     *
+     * @param localKeyedStateHandle the single state handle from which the backend is restored.
+     */
     private void restorePreviousIncrementalFilesStatus(
             IncrementalKeyedStateHandle localKeyedStateHandle) {
         backendUID = localKeyedStateHandle.getBackendIdentifier();
@@ -229,24 +637,20 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
                 localKeyedStateHandle.getCheckpointId(),
                 localKeyedStateHandle.getSharedStateHandles());
         lastCompletedCheckpointId = localKeyedStateHandle.getCheckpointId();
+        logger.info(
+                "Restored previous incremental files status in backend with range {} in operator {}: backend uuid {}, last checkpoint id {}.",
+                keyGroupRange,
+                operatorIdentifier,
+                backendUID,
+                lastCompletedCheckpointId);
     }
 
-    private void restoreBaseDBFromRemoteState(IncrementalRemoteKeyedStateHandle stateHandle)
-            throws Exception {
-        // used as restore source for IncrementalRemoteKeyedStateHandle
-        final Path tmpRestoreInstancePath =
-                instanceBasePath.getAbsoluteFile().toPath().resolve(UUID.randomUUID().toString());
-        final StateHandleDownloadSpec downloadRequest =
-                new StateHandleDownloadSpec(stateHandle, tmpRestoreInstancePath);
-        try {
-            transferRemoteStateToLocalDirectory(Collections.singletonList(downloadRequest));
-            restoreBaseDBFromLocalState(downloadRequest.createLocalStateHandleForDownloadedState());
-        } finally {
-            cleanUpPathQuietly(downloadRequest.getDownloadDestination());
-        }
-    }
-
-    /** Restores RocksDB instance from local state. */
+    /**
+     * Restores the base DB from local state of a single state handle.
+     *
+     * @param localKeyedStateHandle the state handle tor estore from.
+     * @throws Exception on any restore error.
+     */
     private void restoreBaseDBFromLocalState(IncrementalLocalKeyedStateHandle localKeyedStateHandle)
             throws Exception {
         KeyedBackendSerializationProxy<K> serializationProxy =
@@ -267,126 +671,76 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
                 restoreSourcePath);
     }
 
+    /**
+     * Helper method to download files, as specified in the given download specs, to the local
+     * directory.
+     *
+     * @param downloadSpecs specifications of files to download.
+     * @throws Exception On any download error.
+     */
     private void transferRemoteStateToLocalDirectory(
-            Collection<StateHandleDownloadSpec> downloadRequests) throws Exception {
+            Collection<StateHandleDownloadSpec> downloadSpecs) throws Exception {
         try (RocksDBStateDownloader rocksDBStateDownloader =
                 new RocksDBStateDownloader(
                         numberOfTransferringThreads, customInitializationMetrics)) {
             rocksDBStateDownloader.transferAllStateDataToDirectory(
-                    downloadRequests, cancelStreamRegistry);
-        }
-    }
-
-    private void cleanUpPathQuietly(@Nonnull Path path) {
-        try {
-            FileUtils.deleteDirectory(path.toFile());
-        } catch (IOException ex) {
-            logger.warn("Failed to clean up path " + path, ex);
+                    downloadSpecs, cancelStreamRegistry);
         }
     }
 
     /**
-     * Recovery from multi incremental states with rescaling. For rescaling, this method creates a
-     * temporary RocksDB instance for a key-groups shard. All contents from the temporary instance
-     * are copied into the real restore instance and then the temporary instance is discarded.
+     * Helper method to copy all data from the given local state handles to the base DB by using
+     * temporary DB instances.
+     *
+     * @param toImport the state handles to import.
+     * @param startKeyGroupPrefixBytes the min/start key of the key groups range as bytes.
+     * @param stopKeyGroupPrefixBytes the max+1/end key of the key groups range as bytes.
+     * @throws Exception on any copy error.
      */
-    private void restoreWithRescaling(Collection<KeyedStateHandle> restoreStateHandles)
-            throws Exception {
-
-        Preconditions.checkArgument(restoreStateHandles != null && !restoreStateHandles.isEmpty());
-
-        final List<StateHandleDownloadSpec> allDownloadSpecs = new ArrayList<>();
-
-        final List<IncrementalLocalKeyedStateHandle> localKeyedStateHandles =
-                new ArrayList<>(restoreStateHandles.size());
-
-        final Path absolutInstanceBasePath = instanceBasePath.getAbsoluteFile().toPath();
-
-        // Prepare and collect all the download request to pull remote state to a local directory
-        for (KeyedStateHandle stateHandle : restoreStateHandles) {
-            if (stateHandle instanceof IncrementalRemoteKeyedStateHandle) {
-                StateHandleDownloadSpec downloadRequest =
-                        new StateHandleDownloadSpec(
-                                (IncrementalRemoteKeyedStateHandle) stateHandle,
-                                absolutInstanceBasePath.resolve(UUID.randomUUID().toString()));
-                allDownloadSpecs.add(downloadRequest);
-            } else if (stateHandle instanceof IncrementalLocalKeyedStateHandle) {
-                localKeyedStateHandles.add((IncrementalLocalKeyedStateHandle) stateHandle);
-            } else {
-                throw unexpectedStateHandleException(
-                        IncrementalRemoteKeyedStateHandle.class, stateHandle.getClass());
-            }
-        }
-
-        allDownloadSpecs.stream()
-                .map(StateHandleDownloadSpec::createLocalStateHandleForDownloadedState)
-                .forEach(localKeyedStateHandles::add);
-
-        // Transfer remaining key-groups from temporary instance into base DB
-        byte[] startKeyGroupPrefixBytes = new byte[keyGroupPrefixBytes];
-        CompositeKeySerializationUtils.serializeKeyGroup(
-                keyGroupRange.getStartKeyGroup(), startKeyGroupPrefixBytes);
-
-        byte[] stopKeyGroupPrefixBytes = new byte[keyGroupPrefixBytes];
-        CompositeKeySerializationUtils.serializeKeyGroup(
-                keyGroupRange.getEndKeyGroup() + 1, stopKeyGroupPrefixBytes);
-
-        try {
-            // Process all state downloads
-            transferRemoteStateToLocalDirectory(allDownloadSpecs);
-
-            if (useIngestDbRestoreMode) {
-                // Optimized path for merging multiple handles with Ingest/Clip
-                rescaleClipIngestDB(
-                        localKeyedStateHandles, startKeyGroupPrefixBytes, stopKeyGroupPrefixBytes);
-            } else {
-                // Optimized path for single handle and legacy path for merging multiple handles.
-                rescaleCopyFromTemporaryInstance(
-                        localKeyedStateHandles, startKeyGroupPrefixBytes, stopKeyGroupPrefixBytes);
-            }
-
-        } finally {
-            // Cleanup all download directories
-            allDownloadSpecs.stream()
-                    .map(StateHandleDownloadSpec::getDownloadDestination)
-                    .forEach(this::cleanUpPathQuietly);
-        }
-    }
-
-    private void rescaleCopyFromTemporaryInstance(
-            List<IncrementalLocalKeyedStateHandle> localKeyedStateHandles,
+    private void copyToBaseDBUsingTempDBs(
+            List<IncrementalLocalKeyedStateHandle> toImport,
             byte[] startKeyGroupPrefixBytes,
             byte[] stopKeyGroupPrefixBytes)
             throws Exception {
 
-        // Choose the best state handle for the initial DB
-        final IncrementalLocalKeyedStateHandle selectedInitialHandle =
-                RocksDBIncrementalCheckpointUtils.chooseTheBestStateHandleForInitial(
-                        localKeyedStateHandles, keyGroupRange, overlapFractionThreshold);
+        if (toImport.isEmpty()) {
+            return;
+        }
 
-        Preconditions.checkNotNull(selectedInitialHandle);
-
-        // Remove the selected handle from the list so that we don't restore it twice.
-        localKeyedStateHandles.remove(selectedInitialHandle);
-
-        // Init the base DB instance with the initial state
-        initBaseDBForRescaling(selectedInitialHandle);
+        logger.info(
+                "Starting to copy state handles for backend with range {} in operator {} using temporary instances.",
+                keyGroupRange,
+                operatorIdentifier);
 
         try (RocksDBWriteBatchWrapper writeBatchWrapper =
                 new RocksDBWriteBatchWrapper(this.rocksHandle.getDb(), writeBatchSize)) {
-            for (IncrementalLocalKeyedStateHandle stateHandle : localKeyedStateHandles) {
-                try (RestoredDBInstance tmpRestoreDBInfo =
-                        restoreTempDBInstanceFromLocalState(stateHandle)) {
+            for (IncrementalLocalKeyedStateHandle handleToCopy : toImport) {
+                try (RestoredDBInstance restoredDBInstance =
+                        restoreTempDBInstanceFromLocalState(handleToCopy)) {
                     copyTempDbIntoBaseDb(
-                            tmpRestoreDBInfo,
+                            restoredDBInstance,
                             writeBatchWrapper,
                             startKeyGroupPrefixBytes,
                             stopKeyGroupPrefixBytes);
                 }
             }
         }
+
+        logger.info(
+                "Competed copying state handles for backend with range {} in operator {} using temporary instances.",
+                keyGroupRange,
+                operatorIdentifier);
     }
 
+    /**
+     * Helper method tp copy all data from an open temporary DB to the base DB.
+     *
+     * @param tmpRestoreDBInfo the temporary instance.
+     * @param writeBatchWrapper write batch wrapper for writes against the base DB.
+     * @param startKeyGroupPrefixBytes the min/start key of the key groups range as bytes.
+     * @param stopKeyGroupPrefixBytes the max+1/end key of the key groups range as bytes.
+     * @throws Exception on any copy error.
+     */
     private void copyTempDbIntoBaseDb(
             RestoredDBInstance tmpRestoreDBInfo,
             RocksDBWriteBatchWrapper writeBatchWrapper,
@@ -394,9 +748,11 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
             byte[] stopKeyGroupPrefixBytes)
             throws Exception {
 
-        logger.info(
-                "Starting copy of state handle {} to base DB for rescaling.",
-                tmpRestoreDBInfo.srcStateHandle);
+        logger.debug(
+                "Starting copy of state handle {} for backend with range {} in operator {} to base DB using temporary instance.",
+                tmpRestoreDBInfo.srcStateHandle,
+                keyGroupRange,
+                operatorIdentifier);
 
         List<ColumnFamilyDescriptor> tmpColumnFamilyDescriptors =
                 tmpRestoreDBInfo.columnFamilyDescriptors;
@@ -439,204 +795,18 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
                 }
             } // releases native iterator resources
         }
-        logger.info(
-                "Finished copy of state handle {} to base DB for rescaling.",
-                tmpRestoreDBInfo.srcStateHandle);
+        logger.debug(
+                "Finished copy of state handle {} for backend with range {} in operator {} using temporary instance.",
+                tmpRestoreDBInfo.srcStateHandle,
+                keyGroupRange,
+                operatorIdentifier);
     }
 
-    /**
-     * Recovery from multi incremental states with rescaling. For rescaling, this method creates a
-     * temporary RocksDB instance for a key-groups shard. All contents from the temporary instance
-     * are copied into the real restore instance and then the temporary instance is discarded.
-     */
-    private void rescaleClipIngestDB(
-            List<IncrementalLocalKeyedStateHandle> localKeyedStateHandles,
-            byte[] startKeyGroupPrefixBytes,
-            byte[] stopKeyGroupPrefixBytes)
-            throws Exception {
-
-        final Path absolutInstanceBasePath = instanceBasePath.getAbsoluteFile().toPath();
-        final Path exportCfBasePath = absolutInstanceBasePath.resolve("export-cfs");
-        Files.createDirectories(exportCfBasePath);
-
-        final Map<RegisteredStateMetaInfoBase, List<ExportImportFilesMetaData>>
-                exportedColumnFamilyMetaData = new HashMap<>();
-
-        // Choose the best state handle for the initial DB
-        final int selectedInitialHandlePos =
-                RocksDBIncrementalCheckpointUtils.findTheBestStateHandleForInitial(
-                        localKeyedStateHandles, keyGroupRange, overlapFractionThreshold);
-
-        // Move the selected handle to the end of the list so that we can always fall back to
-        // it in case we need to open the base DB from a handle.
-        Collections.swap(
-                localKeyedStateHandles,
-                selectedInitialHandlePos,
-                localKeyedStateHandles.size() - 1);
-
-        // This buffer holds open temporary RocksDB instances that we create from individual handles
-        // and acts as a lookahead buffer, so that we don't need to immediately give up on
-        // import/export when we encounter a database that exceeds the proclaimed key-groups range
-        // of its source state handle.
-        final ArrayDeque<RestoredDBInstance> tmpInstanceBuffer =
-                new ArrayDeque<>(incrementalRestoreInstanceBufferSize);
-
+    private void cleanUpPathQuietly(@Nonnull Path path) {
         try {
-            int minExportKeyGroup = Integer.MAX_VALUE;
-            int maxExportKeyGroup = Integer.MIN_VALUE;
-            int restoreIndex = 0;
-            // Initially, we skip the last handle for the case that we don't find any temporary DB
-            // that can be imported and must resort to the copy approach. Then we can open the base
-            // DB from the skipped handle and save one copy.
-            int skipLastHandle = 1;
-            while (restoreIndex < (localKeyedStateHandles.size() - skipLastHandle)
-                    && tmpInstanceBuffer.size() < incrementalRestoreInstanceBufferSize) {
-
-                IncrementalLocalKeyedStateHandle stateHandle =
-                        localKeyedStateHandles.get(restoreIndex++);
-
-                RestoredDBInstance tmpRestoreDBInfo =
-                        restoreTempDBInstanceFromLocalState(stateHandle);
-
-                tmpInstanceBuffer.add(tmpRestoreDBInfo);
-
-                List<ColumnFamilyHandle> tmpColumnFamilyHandles =
-                        tmpRestoreDBInfo.columnFamilyHandles;
-
-                // Check if the data in all SST files referenced in the handle is within the
-                // proclaimed key-groups range of the handle.
-                if (RocksDBIncrementalCheckpointUtils.isSstDataInKeyGroupRange(
-                        tmpRestoreDBInfo.db, keyGroupPrefixBytes, stateHandle.getKeyGroupRange())) {
-
-                    logger.info(
-                            "Exporting state handle {} for rescaling with Clip/Ingest DB.",
-                            stateHandle);
-
-                    // Export all the Column Families and store the result in
-                    // exportedColumnFamilyMetaData
-                    RocksDBIncrementalCheckpointUtils.exportColumnFamilies(
-                            tmpRestoreDBInfo.db,
-                            tmpColumnFamilyHandles,
-                            tmpRestoreDBInfo.stateMetaInfoSnapshots,
-                            exportCfBasePath,
-                            exportedColumnFamilyMetaData);
-
-                    // We are done with the temporary instance, so we remove it from the buffer and
-                    // close.
-                    tmpInstanceBuffer.removeLast().close();
-
-                    // The base DB will be populated by at least one import, so we don't need to
-                    // keep a spare handle from which we initially create the DB.
-                    skipLastHandle = 0;
-
-                    minExportKeyGroup =
-                            Math.min(
-                                    minExportKeyGroup,
-                                    stateHandle.getKeyGroupRange().getStartKeyGroup());
-                    maxExportKeyGroup =
-                            Math.max(
-                                    maxExportKeyGroup,
-                                    stateHandle.getKeyGroupRange().getEndKeyGroup());
-
-                    logger.info(
-                            "Done exporting state handle {} for rescaling with Clip/Ingest DB.",
-                            stateHandle);
-                }
-            }
-
-            final KeyGroupRange importedKeyGroupsRange;
-            if (exportedColumnFamilyMetaData.isEmpty()) {
-                // Nothing was exported, so we initialize the base DB from the selected best handle
-                // that we moved to the end of the list. We also remove the handle from the list to
-                // avoid restoring it  twice.
-                IncrementalLocalKeyedStateHandle initialHandle =
-                        localKeyedStateHandles.remove(localKeyedStateHandles.size() - 1);
-                restoreBaseDBFromLocalState(initialHandle);
-                importedKeyGroupsRange = initialHandle.getKeyGroupRange();
-            } else {
-                // We initialize the base DB by importing all the exported data.
-                logger.info(
-                        "Importing {} exported state handles for rescaling with Clip/Ingest DB.",
-                        exportedColumnFamilyMetaData.size());
-                rocksHandle.openDB();
-                exportedColumnFamilyMetaData.forEach(
-                        rocksHandle::registerStateColumnFamilyHandleWithImport);
-                importedKeyGroupsRange = new KeyGroupRange(minExportKeyGroup, maxExportKeyGroup);
-                logger.info(
-                        "Done importing {} exported state handles for rescaling with Clip/Ingest DB.",
-                        exportedColumnFamilyMetaData.size());
-            }
-
-            // Use Range delete to clip the temp db to the target range of the backend
-            RocksDBIncrementalCheckpointUtils.clipDBWithKeyGroupRange(
-                    rocksHandle.getDb(),
-                    rocksHandle.getColumnFamilyHandles(),
-                    keyGroupRange,
-                    importedKeyGroupsRange,
-                    keyGroupPrefixBytes);
-
-            // If there are temporary instances for which we detected overlap in the buffer or
-            // if we have remaining unopened handles to restore, we will insert by copy via
-            // temporary instances to base DB.
-            if (!tmpInstanceBuffer.isEmpty() || restoreIndex < localKeyedStateHandles.size()) {
-                // Open write a batch for the base DB.
-                try (RocksDBWriteBatchWrapper writeBatchWrapper =
-                        new RocksDBWriteBatchWrapper(this.rocksHandle.getDb(), writeBatchSize)) {
-
-                    // Write the open temporary instances, draining the buffer.
-                    while (!tmpInstanceBuffer.isEmpty()) {
-                        try (RestoredDBInstance restoredDBInstance = tmpInstanceBuffer.poll()) {
-                            copyTempDbIntoBaseDb(
-                                    restoredDBInstance,
-                                    writeBatchWrapper,
-                                    startKeyGroupPrefixBytes,
-                                    stopKeyGroupPrefixBytes);
-                        }
-                    }
-
-                    // Open temporary instances, one by one, for the remaining handles and copy to
-                    // the base DB.
-                    while (restoreIndex < localKeyedStateHandles.size()) {
-                        try (RestoredDBInstance restoredDBInstance =
-                                restoreTempDBInstanceFromLocalState(
-                                        localKeyedStateHandles.get(restoreIndex++))) {
-                            copyTempDbIntoBaseDb(
-                                    restoredDBInstance,
-                                    writeBatchWrapper,
-                                    startKeyGroupPrefixBytes,
-                                    stopKeyGroupPrefixBytes);
-                        }
-                    }
-                }
-            }
-
-        } finally {
-            // Close native RocksDB objects
-            exportedColumnFamilyMetaData.values().forEach(IOUtils::closeAllQuietly);
-            tmpInstanceBuffer.forEach(IOUtils::closeQuietly);
-            // Cleanup export base directory
-            cleanUpPathQuietly(exportCfBasePath);
-        }
-    }
-
-    private void initBaseDBForRescaling(IncrementalLocalKeyedStateHandle stateHandle)
-            throws Exception {
-
-        // 1. Restore base DB from selected initial handle
-        restoreBaseDBFromLocalState(stateHandle);
-
-        // 2. Clip the base DB instance
-        try {
-            RocksDBIncrementalCheckpointUtils.clipDBWithKeyGroupRange(
-                    this.rocksHandle.getDb(),
-                    this.rocksHandle.getColumnFamilyHandles(),
-                    keyGroupRange,
-                    stateHandle.getKeyGroupRange(),
-                    keyGroupPrefixBytes);
-        } catch (RocksDBException e) {
-            String errMsg = "Failed to clip DB after initialization.";
-            logger.error(errMsg, e);
-            throw new BackendBuildingException(errMsg, e);
+            FileUtils.deleteDirectory(path.toFile());
+        } catch (IOException ex) {
+            logger.warn("Failed to clean up path " + path, ex);
         }
     }
 
@@ -720,7 +890,7 @@ public class RocksDBIncrementalRestoreOperation<K> implements RocksDBRestoreOper
 
     /**
      * This method recreates and registers all {@link ColumnFamilyDescriptor} from Flink's state
-     * meta data snapshot.
+     * metadata snapshot.
      */
     private List<ColumnFamilyDescriptor> createColumnFamilyDescriptors(
             List<StateMetaInfoSnapshot> stateMetaInfoSnapshots, boolean registerTtlCompactFilter) {

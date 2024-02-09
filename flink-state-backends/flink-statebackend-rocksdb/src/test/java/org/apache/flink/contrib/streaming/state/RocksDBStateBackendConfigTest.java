@@ -882,20 +882,25 @@ public class RocksDBStateBackendConfigTest {
     public void testDefaultIncrementalRestoreInstanceBufferSize() {
         EmbeddedRocksDBStateBackend rocksDBStateBackend = new EmbeddedRocksDBStateBackend(true);
         assertEquals(
-                (long)
-                        RocksDBConfigurableOptions.INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE
-                                .defaultValue(),
-                rocksDBStateBackend.getIncrementalRestoreInstanceBufferSize());
+                RocksDBConfigurableOptions.INCREMENTAL_RESTORE_ASYNC_COMPACT_AFTER_RESCALE
+                        .defaultValue(),
+                rocksDBStateBackend.getIncrementalRestoreAsyncCompactAfterRescale());
     }
 
     @Test
     public void testConfigureIncrementalRestoreInstanceBufferSize() {
         EmbeddedRocksDBStateBackend rocksDBStateBackend = new EmbeddedRocksDBStateBackend(true);
         Configuration configuration = new Configuration();
-        configuration.set(RocksDBConfigurableOptions.INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE, 10);
+        boolean notDefault =
+                !RocksDBConfigurableOptions.INCREMENTAL_RESTORE_ASYNC_COMPACT_AFTER_RESCALE
+                        .defaultValue();
+        configuration.set(
+                RocksDBConfigurableOptions.INCREMENTAL_RESTORE_ASYNC_COMPACT_AFTER_RESCALE,
+                notDefault);
         rocksDBStateBackend =
                 rocksDBStateBackend.configure(configuration, getClass().getClassLoader());
-        assertEquals(10, rocksDBStateBackend.getIncrementalRestoreInstanceBufferSize());
+        assertEquals(
+                notDefault, rocksDBStateBackend.getIncrementalRestoreAsyncCompactAfterRescale());
     }
 
     private void verifySetParameter(Runnable setter) {

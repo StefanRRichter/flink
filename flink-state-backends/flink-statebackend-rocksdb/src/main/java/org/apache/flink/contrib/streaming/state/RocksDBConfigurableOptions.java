@@ -266,23 +266,20 @@ public class RocksDBConfigurableOptions implements Serializable {
                                     + "has a chance to be an initial handle. "
                                     + "The default value is 0.0, there is always a handle will be selected for initialization. ");
 
-    public static final ConfigOption<Integer> INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE =
-            key("state.backend.rocksdb.incremental-restore-instance-buffer-size")
-                    .intType()
-                    .defaultValue(4)
-                    .withDescription(
-                            "The maximum number of open temporary RocksDB instances per backend in the lookahead buffer"
-                                    + " during incremental restore with USE_INGEST_DB_RESTORE_MODE = true. Larger buffers"
-                                    + " allow to potentially detect more state handles that can be imported directly"
-                                    + " before we need to fall back to copy.");
-
     public static final ConfigOption<Boolean> USE_INGEST_DB_RESTORE_MODE =
             key("state.backend.rocksdb.use-ingest-db-restore-mode")
                     .booleanType()
-                    .defaultValue(false)
+                    .defaultValue(Boolean.FALSE)
                     .withDescription(
                             "A recovery mode that directly clips and ingests multiple DBs during state recovery if the keys"
-                                    + " in the SST files does not exceed the declared key-group range. ");
+                                    + " in the SST files does not exceed the declared key-group range.");
+
+    public static final ConfigOption<Boolean> INCREMENTAL_RESTORE_ASYNC_COMPACT_AFTER_RESCALE =
+            key("state.backend.rocksdb.incremental-restore-async-compact-after-rescale")
+                    .booleanType()
+                    .defaultValue(Boolean.FALSE)
+                    .withDescription(
+                            "If true, an async compaction of RocksDB is started after every restore after which we detect keys (including tombstones) in the database that are outside the key-groups range of the backend.");
 
     static final ConfigOption<?>[] CANDIDATE_CONFIGS =
             new ConfigOption<?>[] {
@@ -309,7 +306,8 @@ public class RocksDBConfigurableOptions implements Serializable {
                 BLOOM_FILTER_BITS_PER_KEY,
                 BLOOM_FILTER_BLOCK_BASED_MODE,
                 RESTORE_OVERLAP_FRACTION_THRESHOLD,
-                INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE
+                USE_INGEST_DB_RESTORE_MODE,
+                INCREMENTAL_RESTORE_ASYNC_COMPACT_AFTER_RESCALE
             };
 
     private static final Set<ConfigOption<?>> POSITIVE_INT_CONFIG_SET =
@@ -318,8 +316,7 @@ public class RocksDBConfigurableOptions implements Serializable {
                             MAX_BACKGROUND_THREADS,
                             LOG_FILE_NUM,
                             MAX_WRITE_BUFFER_NUMBER,
-                            MIN_WRITE_BUFFER_NUMBER_TO_MERGE,
-                            INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE));
+                            MIN_WRITE_BUFFER_NUMBER_TO_MERGE));
 
     private static final Set<ConfigOption<?>> SIZE_CONFIG_SET =
             new HashSet<>(

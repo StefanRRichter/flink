@@ -111,10 +111,6 @@ class RocksDBHandle implements AutoCloseable {
         this.writeBufferManagerCapacity = writeBufferManagerCapacity;
     }
 
-    boolean isOpen() {
-        return db != null;
-    }
-
     void openDB() throws IOException {
         loadDb();
     }
@@ -191,6 +187,12 @@ class RocksDBHandle implements AutoCloseable {
         return registeredStateMetaInfoEntry;
     }
 
+    /**
+     * Registers a new column family and imports data from the given export.
+     *
+     * @param stateMetaInfo info about the state to create.
+     * @param cfMetaDataList the data to import.
+     */
     void registerStateColumnFamilyHandleWithImport(
             RegisteredStateMetaInfoBase stateMetaInfo,
             List<ExportImportFilesMetaData> cfMetaDataList) {

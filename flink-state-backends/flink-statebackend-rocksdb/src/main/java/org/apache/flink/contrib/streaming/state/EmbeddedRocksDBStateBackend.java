@@ -70,7 +70,7 @@ import java.util.UUID;
 import java.util.function.Supplier;
 
 import static org.apache.flink.configuration.description.TextElement.text;
-import static org.apache.flink.contrib.streaming.state.RocksDBConfigurableOptions.INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE;
+import static org.apache.flink.contrib.streaming.state.RocksDBConfigurableOptions.INCREMENTAL_RESTORE_ASYNC_COMPACT_AFTER_RESCALE;
 import static org.apache.flink.contrib.streaming.state.RocksDBConfigurableOptions.RESTORE_OVERLAP_FRACTION_THRESHOLD;
 import static org.apache.flink.contrib.streaming.state.RocksDBConfigurableOptions.USE_INGEST_DB_RESTORE_MODE;
 import static org.apache.flink.contrib.streaming.state.RocksDBConfigurableOptions.WRITE_BATCH_SIZE;
@@ -108,8 +108,6 @@ public class EmbeddedRocksDBStateBackend extends AbstractManagedMemoryStateBacke
     private static final long UNDEFINED_WRITE_BATCH_SIZE = -1;
 
     private static final double UNDEFINED_OVERLAP_FRACTION_THRESHOLD = -1;
-
-    private static final int UNDEFINED_INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE = -1;
 
     // ------------------------------------------------------------------------
 
@@ -174,13 +172,17 @@ public class EmbeddedRocksDBStateBackend extends AbstractManagedMemoryStateBacke
      */
     private final double overlapFractionThreshold;
 
-    private final int incrementalRestoreInstanceBufferSize;
-
     /**
      * Whether we use the optimized Ingest/Clip DB method for rescaling RocksDB incremental
      * checkpoints.
      */
     private final TernaryBoolean useIngestDbRestoreMode;
+
+    /**
+     * Whether we trigger an async compaction after restores for which we detect state in the
+     * database (including tombstones) that exceed the proclaimed key-groups range of the backend.
+     */
+    private final TernaryBoolean incrementalRestoreAsyncCompactAfterRescale;
 
     /** Factory for Write Buffer Manager and Block Cache. */
     private RocksDBMemoryFactory rocksDBMemoryFactory;
@@ -212,11 +214,10 @@ public class EmbeddedRocksDBStateBackend extends AbstractManagedMemoryStateBacke
         this.memoryConfiguration = new RocksDBMemoryConfiguration();
         this.writeBatchSize = UNDEFINED_WRITE_BATCH_SIZE;
         this.overlapFractionThreshold = UNDEFINED_OVERLAP_FRACTION_THRESHOLD;
-        this.incrementalRestoreInstanceBufferSize =
-                UNDEFINED_INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE;
         this.rocksDBMemoryFactory = RocksDBMemoryFactory.DEFAULT;
         this.priorityQueueConfig = new RocksDBPriorityQueueConfig();
         this.useIngestDbRestoreMode = TernaryBoolean.UNDEFINED;
+        this.incrementalRestoreAsyncCompactAfterRescale = TernaryBoolean.UNDEFINED;
     }
 
     /**
@@ -311,11 +312,11 @@ public class EmbeddedRocksDBStateBackend extends AbstractManagedMemoryStateBacke
                 overlapFractionThreshold >= 0 && this.overlapFractionThreshold <= 1,
                 "Overlap fraction threshold of restoring should be between 0 and 1");
 
-        incrementalRestoreInstanceBufferSize =
-                original.incrementalRestoreInstanceBufferSize
-                                == UNDEFINED_INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE
-                        ? config.get(INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE)
-                        : original.incrementalRestoreInstanceBufferSize;
+        incrementalRestoreAsyncCompactAfterRescale =
+                original.incrementalRestoreAsyncCompactAfterRescale == TernaryBoolean.UNDEFINED
+                        ? TernaryBoolean.fromBoxedBoolean(
+                                config.get(INCREMENTAL_RESTORE_ASYNC_COMPACT_AFTER_RESCALE))
+                        : original.incrementalRestoreAsyncCompactAfterRescale;
 
         useIngestDbRestoreMode =
                 original.useIngestDbRestoreMode == TernaryBoolean.UNDEFINED
@@ -493,8 +494,8 @@ public class EmbeddedRocksDBStateBackend extends AbstractManagedMemoryStateBacke
                                 resourceContainer.getMemoryWatcherOptions(nativeMetricOptions))
                         .setWriteBatchSize(getWriteBatchSize())
                         .setOverlapFractionThreshold(getOverlapFractionThreshold())
-                        .setIncrementalRestoreInstanceBufferSize(
-                                getIncrementalRestoreInstanceBufferSize())
+                        .setIncrementalRestoreAsyncCompactAfterRescale(
+                                getIncrementalRestoreAsyncCompactAfterRescale())
                         .setUseIngestDbRestoreMode(getUseIngestDbRestoreMode());
         return builder.build();
     }
@@ -834,11 +835,9 @@ public class EmbeddedRocksDBStateBackend extends AbstractManagedMemoryStateBacke
                 : overlapFractionThreshold;
     }
 
-    int getIncrementalRestoreInstanceBufferSize() {
-        return incrementalRestoreInstanceBufferSize
-                        == UNDEFINED_INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE
-                ? INCREMENTAL_RESTORE_INSTANCE_BUFFER_SIZE.defaultValue()
-                : incrementalRestoreInstanceBufferSize;
+    boolean getIncrementalRestoreAsyncCompactAfterRescale() {
+        return incrementalRestoreAsyncCompactAfterRescale.getOrDefault(
+                INCREMENTAL_RESTORE_ASYNC_COMPACT_AFTER_RESCALE.defaultValue());
     }
 
     boolean getUseIngestDbRestoreMode() {
